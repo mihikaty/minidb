@@ -1,0 +1,8 @@
+/target
+*.log
+*.sst
+/data
+
+# Local config and secrets (none needed today; here so they can't be committed by accident)
+.env
+.env.*
