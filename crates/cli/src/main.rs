@@ -1,7 +1,9 @@
-//! A tiny REPL for poking at the storage engine.
+//! A tiny REPL for poking at the storage engine. Data is saved to disk, so
+//! quitting and reopening keeps everything.
 //!
 //! ```text
-//! $ cargo run -p minidb-cli
+//! $ cargo run -p minidb-cli              # uses ./data
+//! $ cargo run -p minidb-cli -- /tmp/db   # or any directory
 //! > put name mihika
 //! OK
 //! > get name
@@ -9,17 +11,38 @@
 //! ```
 
 use std::io::{self, BufRead, Write};
+use std::process::ExitCode;
 
 use minidb_storage::Db;
 
-fn main() {
-    let mut db = Db::new();
+fn main() -> ExitCode {
+    let dir = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "data".to_string());
+    let mut db = match Db::open(&dir) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("could not open database at {dir}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
+    let recovery = db.recovery();
     println!(
-        "minidb — commands: put <k> <v> | get <k> | del <k> | scan <start> <end> | len | exit"
+        "minidb at {dir} ({} keys, replayed {} log records)",
+        db.len(),
+        recovery.records
     );
+    if recovery.truncated_bytes > 0 {
+        println!(
+            "note: cut {} bytes of an incomplete write off the log (left by a crash)",
+            recovery.truncated_bytes
+        );
+    }
+    println!("commands: put <k> <v> | get <k> | del <k> | scan <start> <end> | len | exit");
     loop {
         print!("> ");
         stdout.flush().ok();
@@ -30,23 +53,18 @@ fn main() {
         }
         let parts: Vec<&str> = line.split_whitespace().collect();
 
-        match parts.as_slice() {
+        // Each command returns a Result; errors are printed and the REPL
+        // keeps going, the way a database shell should.
+        let result = match parts.as_slice() {
             [] => continue,
             ["exit"] | ["quit"] => break,
-            ["put", k, v] => {
-                db.put(k.as_bytes(), v.as_bytes());
-                println!("OK");
-            }
-            ["get", k] => match db.get(k.as_bytes()) {
+            ["put", k, v] => db.put(k.as_bytes(), v.as_bytes()).map(|()| println!("OK")),
+            ["get", k] => db.get(k.as_bytes()).map(|v| match v {
                 Some(v) => println!("{}", String::from_utf8_lossy(&v)),
                 None => println!("(nil)"),
-            },
-            ["del", k] => {
-                db.delete(k.as_bytes());
-                println!("OK");
-            }
-            ["scan", start, end] => {
-                let rows = db.scan(start.as_bytes(), end.as_bytes());
+            }),
+            ["del", k] => db.delete(k.as_bytes()).map(|()| println!("OK")),
+            ["scan", start, end] => db.scan(start.as_bytes(), end.as_bytes()).map(|rows| {
                 for (k, v) in &rows {
                     println!(
                         "{} = {}",
@@ -55,9 +73,20 @@ fn main() {
                     );
                 }
                 println!("({} rows)", rows.len());
+            }),
+            ["len"] => {
+                println!("{}", db.len());
+                Ok(())
             }
-            ["len"] => println!("{}", db.len()),
-            _ => println!("unknown command"),
+            _ => {
+                println!("unknown command");
+                Ok(())
+            }
+        };
+
+        if let Err(e) = result {
+            println!("error: {e}");
         }
     }
+    ExitCode::SUCCESS
 }

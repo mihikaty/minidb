@@ -9,19 +9,40 @@ A storage engine and vector database written in Rust from scratch, to learn how 
 ## Quick start
 
 ```bash
-cargo test            # run all tests
-cargo run -p minidb-cli
+cargo test                          # all tests, including 20 crash rounds
+CRASH_ROUNDS=100 cargo test m2_crash  # a longer crash run
+cargo run -p minidb-cli             # REPL, stores data in ./data
 ```
 
 ```
+minidb at data (0 keys, replayed 0 log records)
 > put name mihika
 OK
 > get name
 mihika
-> scan a z
-name = mihika
-(1 rows)
+> exit
 ```
+
+Data is kept on disk, so `get name` still works after restarting the REPL.
+
+## Durability
+
+Every `put` and `delete` is appended to the write-ahead log (`wal.log`) before it changes anything in memory. When `put` returns `Ok`, the write survives a crash.
+
+`SyncMode` controls how far "survives" goes:
+
+| Mode | Survives the process crashing | Survives power loss | Speed |
+|---|---|---|---|
+| `SyncMode::EveryWrite` (default) | Yes | Yes | Each write waits for the disk (`fsync`) |
+| `SyncMode::OsDecides` | Yes | No: the last few seconds can be lost | Much faster |
+
+```rust
+let db = Db::open_with("data", Options { sync: SyncMode::OsDecides })?;
+```
+
+On open, the log is replayed to rebuild the in-memory table. A crash mid-write can leave a partial record at the end of the log; replay cuts it off and reports it in `db.recovery()`. Damage anywhere else in the log is reported as `Error::Corruption` and the database refuses to open, rather than silently dropping data.
+
+**How this is tested:** `tests/m2_crash.rs` starts a separate process that writes as fast as it can, kills it with SIGKILL at a different moment each round, reopens the database and checks that every write the process reported as done is present with the right value. `tests/m2_recovery.rs` cuts the log at every possible byte, garbles the last record, pads it with zeros and corrupts the middle, and checks each case. The crash test covers process crashes, not power loss; testing power loss needs a VM or a fault-injecting filesystem.
 
 ---
 
@@ -60,7 +81,12 @@ name = mihika
 | Storage structure | LSM tree | Simpler to get right than a B-tree, fast writes, and each part (WAL, flush, compaction) teaches something separate |
 | Keys and values | Raw bytes | Callers (vector index, SQL layer) can encode whatever they need |
 | Memtable | `BTreeMap` first, skiplist later | Get it working before making it fast |
-| Durability | WAL with CRC32 checksums, fsync on commit (configurable) | Crash recovery is the core of what makes it a database |
+| Durability | WAL with CRC32C checksums, fsync on commit (configurable) | Crash recovery is the core of what makes it a database |
+| WAL records | Sequence number on every record | Gives writes a total order; needed later for snapshots and transactions |
+| Size limits | Keys ≤ 64 KB, values ≤ 16 MB | Replay loads each record into memory, so records must be bounded |
+| Sync default | `fsync` on every write | Safe unless told otherwise; `OsDecides` is opt-in |
+| Torn tail vs corruption | Cut a bad record only if it is the last thing in the log | Never silently drop valid records that come after damage |
+| Concurrency guard | `LOCK` file with an OS file lock | Released automatically if the process dies, so a crash never leaves a stale lock |
 | SSTable format | Data blocks + index block + bloom filter + footer | Standard layout, easy to explain |
 | Compaction | Simple leveled (L0 → L1) | Size-tiered vs leveled tradeoffs can come later |
 | Vector index | HNSW, nodes stored in a `Vec` and referenced by index | Avoids borrow-checker fights with graph references |
@@ -76,17 +102,19 @@ Each milestone ends with passing tests and a tagged commit.
 - Make `cargo test -p minidb-storage` pass (tests are in `crates/storage/tests/m1_basic.rs`)
 - Learn Rust as you go: ownership, borrowing, `Option`, slices vs `Vec`
 
-### M2 — Write-ahead log + crash recovery (week 2) ← **current**
-- Append every write to `wal.log` as `[len][crc32][payload]`
-- Replay the WAL on startup
-- Handle a torn (half-written) last record
-- Test: kill the process mid-write, restart, confirm no corrupted data
-- Switch the API to return `Result` for I/O errors
+### M2 — Write-ahead log + crash recovery (week 2) ✓ done
+- ✓ Error type, `Db::open(path)`, `Result` everywhere, size limits (64 KB keys, 16 MB values)
+- ✓ Record format: `[crc32c][length][seq][type][key len][key][value len][value]`, little-endian (see `crates/storage/src/wal/record.rs`)
+- ✓ Every write is appended to `wal.log` before it's applied, with a configurable sync mode
+- ✓ Replay on open, cutting off a torn last record; corruption mid-log refuses to open
+- ✓ Crash test: a child process is killed with SIGKILL mid-write, repeatedly, and every acknowledged write must survive
+- ✓ A `LOCK` file stops two processes from opening the same database
 
-### M3 — SSTables + flush (week 3)
+### M3 — SSTables + flush (week 3) ← **current**
+- ✓ Tombstones in the memtable: a delete is remembered, not forgotten
+- ✓ SSTable writer and reader: ~4 KB checksummed data blocks, block index, footer; one block read per lookup (see `crates/storage/src/sst/mod.rs`). Not used by `Db` until flush lands
 - Freeze the memtable at a size limit and flush to an immutable sorted `.sst` file
 - Read path: memtable → newest SSTable → oldest
-- Tombstones for deletes
 - MANIFEST file tracking live SSTables
 
 ### M4 — Compaction + bloom filters + benchmarks (week 4)

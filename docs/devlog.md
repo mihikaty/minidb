@@ -22,3 +22,45 @@ Short notes as I go: what I built, what broke, what I learned. These become the 
   - `delete` really removes the key for now. It becomes a tombstone write in Task 3.
 - **Learned:**
 - **Next:** Task 2, the write-ahead log. Decide the record format first.
+
+### 2026-12-15
+- **Did:** Task 2.1 and 2.2. Error type, `Db::open(path)`, `Result` on every method, size limits, and the WAL record encoder/decoder. 28 tests pass.
+- **Decisions:**
+  - Record format: `[crc32c][length][seq][type][key len][key][value len][value]`, little-endian. The checksum covers the length field too.
+  - Sequence number on every record (8 bytes), for snapshots and transactions later.
+  - Keys ≤ 64 KB, values ≤ 16 MB. Checked before anything changes.
+  - CRC32C (same as RocksDB/LevelDB), via the `crc32c` crate.
+  - The decoder reports three outcomes: a record, "incomplete" (ran out of bytes), or corruption. Whether incomplete means a torn write is decided by replay, based on position in the file.
+  - Error type written by hand (no `thiserror`) to learn the pieces.
+- **Learned:**
+- **Next:** 2.3, appending to the log file and the fsync setting.
+
+### 2026-12-16
+- **Did:** Task 2.3–2.5. Writes go to `wal.log` before memory, replay on open, torn-tail handling, LOCK file, crash test. 42 tests pass; 100 crash rounds pass.
+- **Decisions:**
+  - `SyncMode::EveryWrite` (fsync per write) is the default; `OsDecides` is opt-in. A killed process loses nothing in either mode; only power loss separates them.
+  - Write path: encode, append, (fsync), then memtable. If the append fails, memory is untouched and the sequence number isn't used.
+  - A failed write or fsync "poisons" the log: every later write is refused until reopen. After a failed fsync the OS may have dropped the data, so retrying could lie.
+  - On a failed write, the file is cut back to the last complete record so the next write can't land after garbage.
+  - Replay cuts off: a record the file ends partway through, a last record that fails its checksum, or a run of zero bytes at the end. Anything else is corruption and the database refuses to open.
+  - An incomplete record with a valid record after it is corruption (a damaged length field), not a torn write. Caught by `bad_length_in_the_middle_refuses_to_open`.
+  - Sequence numbers must strictly increase during replay.
+  - Syncing the directory after creating `wal.log`, so the file itself survives a power cut.
+  - `LOCK` file with `File::try_lock` (Rust 1.89+). The OS releases it if the process dies.
+- **Bug found by the crash test:** my first version of the test treated the write in flight at the kill as "unexpected" in later rounds. It's allowed to be there, and once a reopen sees it, it has to stay. The test was wrong, not the engine.
+- **Observed:** 0 torn records in 100 SIGKILL rounds. A small `write()` to a file is effectively all-or-nothing when only the process dies; torn records come from power loss or the OS crashing. That's why `m2_recovery.rs` also cuts the log at every byte by hand.
+- **Learned:**
+- **Next:** Task 3, SSTables. Start with tombstones in the memtable.
+
+### 2026-12-17
+- **Did:** Task 3.1–3.3. Tombstones in the memtable, SSTable writer and reader. Fixed a new clippy lint in the crash test.
+- **Decisions:**
+  - The memtable stores `Option<Vec<u8>>`; `None` is a tombstone. A table lookup returns three answers: not here, deleted, or a value.
+  - Entries are never split across blocks. A block closes before passing 4 KB.
+  - CRC32C on each data block, the index and the footer, so a read verifies only what it loads.
+  - The index stores each block's last key, so binary search finds the only candidate block.
+  - Tables are written to `.sst.tmp`, fsynced, renamed, then the directory is synced.
+  - The footer stores the newest sequence number, so numbering survives deleting the log.
+  - Positional reads, so concurrent `get`s don't share a file cursor.
+- **Learned:**
+- **Next:** 3.4, flush: numbered WAL files, size trigger, crash injection at each step. Then 3.5, merged reads, where `len` becomes `Result<usize>` and `scan` an iterator.
