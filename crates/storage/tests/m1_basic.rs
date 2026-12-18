@@ -34,7 +34,7 @@ fn put_overwrites_existing_value() -> Result<()> {
     db.put(b"k", b"v1")?;
     db.put(b"k", b"v2")?;
     assert_eq!(db.get(b"k")?, Some(b"v2".to_vec()));
-    assert_eq!(db.len(), 1);
+    assert_eq!(db.len()?, 1);
     Ok(())
 }
 
@@ -44,7 +44,7 @@ fn delete_removes_key() -> Result<()> {
     db.put(b"k", b"v")?;
     db.delete(b"k")?;
     assert_eq!(db.get(b"k")?, None);
-    assert!(db.is_empty());
+    assert!(db.is_empty()?);
     Ok(())
 }
 
@@ -52,7 +52,7 @@ fn delete_removes_key() -> Result<()> {
 fn delete_missing_key_is_ok() -> Result<()> {
     let (_dir, mut db) = open_temp();
     db.delete(b"ghost")?;
-    assert!(db.is_empty());
+    assert!(db.is_empty()?);
     Ok(())
 }
 
@@ -81,7 +81,7 @@ fn scan_returns_sorted_half_open_range() -> Result<()> {
         db.put(k.as_bytes(), k.to_uppercase().as_bytes())?;
     }
 
-    let got = db.scan(b"b", b"e")?;
+    let got = db.scan(b"b", b"e")?.collect::<Result<Vec<_>>>()?;
     let want: Vec<(Vec<u8>, Vec<u8>)> = vec![
         (b"b".to_vec(), b"B".to_vec()),
         (b"c".to_vec(), b"C".to_vec()),
@@ -96,7 +96,7 @@ fn scan_with_start_after_end_is_empty() -> Result<()> {
     let (_dir, mut db) = open_temp();
     db.put(b"a", b"1")?;
     db.put(b"z", b"2")?;
-    assert!(db.scan(b"z", b"a")?.is_empty());
+    assert!(db.scan(b"z", b"a")?.next().is_none());
     Ok(())
 }
 
@@ -104,7 +104,7 @@ fn scan_with_start_after_end_is_empty() -> Result<()> {
 fn scan_with_equal_bounds_is_empty() -> Result<()> {
     let (_dir, mut db) = open_temp();
     db.put(b"m", b"1")?;
-    assert!(db.scan(b"m", b"m")?.is_empty());
+    assert!(db.scan(b"m", b"m")?.next().is_none());
     Ok(())
 }
 
@@ -115,7 +115,10 @@ fn scan_does_not_return_deleted_keys() -> Result<()> {
     db.put(b"b", b"2")?;
     db.put(b"c", b"3")?;
     db.delete(b"b")?;
-    let keys: Vec<Vec<u8>> = db.scan(b"a", b"z")?.into_iter().map(|(k, _)| k).collect();
+    let keys = db
+        .scan(b"a", b"z")?
+        .map(|entry| entry.map(|(k, _)| k))
+        .collect::<Result<Vec<_>>>()?;
     assert_eq!(keys, vec![b"a".to_vec(), b"c".to_vec()]);
     Ok(())
 }

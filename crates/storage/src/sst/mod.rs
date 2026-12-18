@@ -26,9 +26,8 @@ mod writer;
 #[cfg(test)]
 mod tests;
 
-// Unused until flush (Task 3.4); remove the `allow` then.
-#[allow(unused_imports)]
-pub(crate) use {reader::Reader, writer::Writer};
+pub(crate) use reader::Reader;
+pub(crate) use writer::Writer;
 
 use crate::error::Error;
 

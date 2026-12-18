@@ -4,18 +4,45 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
+use crate::files::{self, log_path, table_path};
+use crate::merge::{Scan, Source};
+use crate::sst;
 use crate::value::Value;
 use crate::wal::record::{Op, Record, MAX_KEY_LEN, MAX_VALUE_LEN};
-use crate::wal::{Recovery, SyncMode, Wal};
+use crate::wal::{sync_dir, Recovery, SyncMode, Wal};
 
 /// Name of the lock file inside the database directory.
 const LOCK_FILE_NAME: &str = "LOCK";
 
 /// Settings for opening a database. `Options::default()` is the safe choice.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct Options {
     /// When writes are forced onto the physical disk. See [`SyncMode`].
     pub sync: SyncMode,
+    /// Once this many key and value bytes have been written, the memtable is
+    /// flushed to a table before the next write. Overwrites count too, which
+    /// keeps the log (and so replay time) bounded.
+    pub memtable_limit: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            sync: SyncMode::default(),
+            memtable_limit: 4 * 1024 * 1024,
+        }
+    }
+}
+
+/// The points between the steps of a flush, where tests inject a crash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushStep {
+    /// The table is written but still has its `.tmp` name.
+    TableWritten,
+    /// The table is durable; the old log is still the current one.
+    TableRenamed,
+    /// The new log exists; the old one hasn't been deleted.
+    NewLogCreated,
 }
 
 /// The database handle.
@@ -25,20 +52,31 @@ pub struct Options {
 /// vector index and SQL layer can encode keys however they need.
 ///
 /// Every write goes to the write-ahead log first, then to the in-memory
-/// sorted map (the memtable). Opening the database replays the log to
-/// rebuild the memtable.
+/// sorted map (the memtable). A full memtable is flushed to an SSTable and a
+/// new log is started. Reads check the memtable, then tables newest first.
 #[derive(Debug)]
 pub struct Db {
     dir: PathBuf,
-    /// A deleted key stays here as `None` (a tombstone). Once flushed
-    /// tables exist on disk, forgetting the key would bring back its old
-    /// value from an older table.
+    options: Options,
+    /// A deleted key stays here as `None` (a tombstone). Forgetting it would
+    /// bring back its old value from an older table.
     memtable: BTreeMap<Vec<u8>, Value>,
+    /// Key and value bytes written since the last flush.
+    memtable_bytes: usize,
+    /// Flushed tables, oldest first.
+    tables: Vec<sst::Reader>,
     wal: Wal,
+    log_number: u64,
     /// Sequence number for the next write. Starts after the last one in the
-    /// log, so numbers keep increasing across restarts.
+    /// tables and log, so numbers keep increasing across restarts.
     next_seq: u64,
     recovery: Recovery,
+    /// Set if a flush fails partway. The current log may already be covered
+    /// by a table, so anything appended to it would be thrown away on the
+    /// next open.
+    flush_failed: bool,
+    #[cfg(test)]
+    crash_at: Option<FlushStep>,
     /// Held for as long as the `Db` exists. The OS releases the lock when
     /// the file is closed, including when the process crashes, so a stale
     /// lock can never block a restart.
@@ -58,18 +96,70 @@ impl Db {
         fs::create_dir_all(&dir)?;
 
         let lock = lock_dir(&dir)?;
+        let mut found = files::list(&dir)?;
 
+        for path in &found.unfinished {
+            fs::remove_file(path)?;
+        }
+
+        let mut tables = Vec::new();
+        let mut last_seq = 0;
+        for path in found.tables.values() {
+            let table = sst::Reader::open(path)?;
+            last_seq = last_seq.max(table.max_seq());
+            tables.push(table);
+        }
+
+        // A crash can leave behind logs that a table already covers.
+        let flushed = found.tables.keys().next_back().copied();
+        if let Some(flushed) = flushed {
+            // Make sure the table's name is on disk before deleting the only
+            // other copy of its data.
+            sync_dir(&dir)?;
+            let newer = found.logs.split_off(&(flushed + 1));
+            for path in found.logs.values() {
+                fs::remove_file(path)?;
+            }
+            found.logs = newer;
+        }
+
+        // Replay what's left, oldest first. The newest stays open for writes.
+        let log_number = found
+            .logs
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or_else(|| flushed.map_or(1, |n| n + 1));
         let mut memtable = BTreeMap::new();
-        let (wal, last_seq, recovery) = Wal::open(&dir, options.sync, |record| {
-            apply(&mut memtable, record.op);
-        })?;
+        let mut memtable_bytes = 0;
+        let mut recovery = Recovery::default();
+        let mut replay = |number: u64| -> Result<Wal> {
+            let (wal, seq, found) = Wal::open(&log_path(&dir, number), options.sync, |record| {
+                memtable_bytes += apply(&mut memtable, record.op);
+            })?;
+            last_seq = last_seq.max(seq);
+            recovery.records += found.records;
+            recovery.truncated_bytes += found.truncated_bytes;
+            Ok(wal)
+        };
+        for &number in found.logs.keys().filter(|&&n| n != log_number) {
+            replay(number)?;
+        }
+        let wal = replay(log_number)?;
 
         Ok(Self {
             dir,
+            options,
             memtable,
+            memtable_bytes,
+            tables,
             wal,
+            log_number,
             next_seq: last_seq + 1,
             recovery,
+            flush_failed: false,
+            #[cfg(test)]
+            crash_at: None,
             _lock: lock,
         })
     }
@@ -100,11 +190,18 @@ impl Db {
 
     /// Return the value for `key`, or `None` if it doesn't exist.
     ///
-    /// Returns `Result` even though it can't fail yet: once reads hit
-    /// SSTables on disk (Task 3), they can.
+    /// The newest source that knows the key decides: the memtable, then each
+    /// table from newest to oldest.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        // Missing and deleted look the same to the caller.
-        Ok(self.memtable.get(key).cloned().flatten())
+        if let Some(value) = self.memtable.get(key) {
+            return Ok(value.clone());
+        }
+        for table in self.tables.iter().rev() {
+            if let Some(value) = table.get(key)? {
+                return Ok(value); // a tombstone stops the search too
+            }
+        }
+        Ok(None)
     }
 
     /// Remove `key`. Deleting a key that doesn't exist is not an error.
@@ -117,65 +214,142 @@ impl Db {
         self.write(Op::Delete { key: key.to_vec() })
     }
 
-    /// Return all key-value pairs with `start <= key < end`, in key order.
+    /// Iterate over the key-value pairs with `start <= key < end`, in key
+    /// order.
     ///
     /// The range is half-open (end excluded) so that adjacent scans like
     /// `[a, m)` and `[m, z)` never overlap or skip a key.
     ///
-    /// If `start >= end`, returns an empty vec instead of panicking.
-    pub fn scan(&self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        // `BTreeMap::range` panics when start > end, and an empty half-open
-        // range (start == end) has nothing in it anyway.
+    /// If `start >= end`, the iterator is empty.
+    pub fn scan(&self, start: &[u8], end: &[u8]) -> Result<Scan<'_>> {
+        // `BTreeMap::range` panics when start > end.
         if start >= end {
-            return Ok(Vec::new());
+            return Scan::new(Vec::new());
         }
-
-        Ok(self
-            .memtable
-            .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
-            // Returning `None` from `filter_map` skips tombstones.
-            .filter_map(|(k, v)| Some((k.clone(), v.clone()?)))
-            .collect())
+        self.merged(start, Some(end))
     }
 
-    /// Number of live keys. Walks the whole memtable, because tombstones
-    /// don't count.
-    pub fn len(&self) -> usize {
-        self.memtable.values().filter(|v| v.is_some()).count()
+    /// Number of live keys. This merges the memtable and every table, so it
+    /// costs a full scan.
+    pub fn len(&self) -> Result<usize> {
+        let mut count = 0;
+        for entry in self.merged(&[], None)? {
+            entry?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     /// True if the database holds no keys.
-    pub fn is_empty(&self) -> bool {
-        self.memtable.values().all(|v| v.is_none())
+    pub fn is_empty(&self) -> Result<bool> {
+        Ok(self.merged(&[], None)?.next().transpose()?.is_none())
+    }
+
+    fn merged(&self, start: &[u8], end: Option<&[u8]>) -> Result<Scan<'_>> {
+        let bounds = (
+            Bound::Included(start),
+            end.map_or(Bound::Unbounded, Bound::Excluded),
+        );
+        // Newest first: that order is how the merge breaks ties.
+        let mut sources: Vec<Source<'_>> = vec![Box::new(
+            self.memtable
+                .range::<[u8], _>(bounds)
+                .map(|(k, v)| Ok((k.clone(), v.clone()))),
+        )];
+        for table in self.tables.iter().rev() {
+            sources.push(Box::new(table.range(start, end)));
+        }
+        Scan::new(sources)
     }
 
     /// The write path: log first, then memory.
     ///
     /// If the log append fails, the memtable is untouched and the sequence
     /// number isn't used up, so memory never holds a write the log lacks.
+    ///
+    /// A due flush happens before the new write is logged. That way, if the
+    /// flush fails, the error truthfully means "this write didn't happen".
     fn write(&mut self, op: Op) -> Result<()> {
+        if self.flush_failed || self.wal.is_poisoned() {
+            return Err(Error::Poisoned);
+        }
+        if self.memtable_bytes >= self.options.memtable_limit && !self.memtable.is_empty() {
+            if let Err(e) = self.flush() {
+                self.flush_failed = true;
+                return Err(e);
+            }
+        }
+
         let record = Record {
             seq: self.next_seq,
             op,
         };
         self.wal.append(&record)?;
         self.next_seq += 1;
-        apply(&mut self.memtable, record.op);
+        self.memtable_bytes += apply(&mut self.memtable, record.op);
+        Ok(())
+    }
+
+    /// Turn the memtable into a table and start a new log.
+    ///
+    /// Each step leaves the directory in a state that `open_with` can recover
+    /// from, so a crash between any two of them loses nothing.
+    fn flush(&mut self) -> Result<()> {
+        // 1. Write the table under a temporary name.
+        let path = table_path(&self.dir, self.log_number);
+        let mut writer = sst::Writer::create(&path)?;
+        for (key, value) in &self.memtable {
+            writer.add(key, value.as_deref())?;
+        }
+        self.crash_point(FlushStep::TableWritten)?;
+
+        // 2. fsync it and give it its real name.
+        writer.finish(self.next_seq - 1)?;
+        self.crash_point(FlushStep::TableRenamed)?;
+        let table = sst::Reader::open(&path)?;
+
+        // 3. Start the next log.
+        let next = self.log_number + 1;
+        let (wal, _, _) = Wal::open(&log_path(&self.dir, next), self.options.sync, |_| {})?;
+        self.crash_point(FlushStep::NewLogCreated)?;
+
+        // 4. Delete the logs the table has replaced.
+        for (number, path) in files::list(&self.dir)?.logs {
+            if number <= self.log_number {
+                fs::remove_file(path)?;
+            }
+        }
+
+        self.wal = wal;
+        self.log_number = next;
+        self.tables.push(table);
+        self.memtable.clear();
+        self.memtable_bytes = 0;
+        Ok(())
+    }
+
+    /// Does nothing outside tests.
+    fn crash_point(&self, step: FlushStep) -> Result<()> {
+        #[cfg(test)]
+        if self.crash_at == Some(step) {
+            return Err(Error::Io(std::io::Error::other("injected crash")));
+        }
+        let _ = step;
         Ok(())
     }
 }
 
-/// Apply one logged operation to the memtable. Shared by the write path and
-/// replay, so a write and its replay can never behave differently.
-fn apply(memtable: &mut BTreeMap<Vec<u8>, Value>, op: Op) {
-    match op {
-        Op::Put { key, value } => {
-            memtable.insert(key, Some(value));
-        }
-        Op::Delete { key } => {
-            memtable.insert(key, None);
-        }
-    }
+/// Apply one logged operation to the memtable and return the key and value
+/// bytes it added. Shared by the write path and replay, so a write and its
+/// replay can never behave differently.
+fn apply(memtable: &mut BTreeMap<Vec<u8>, Value>, op: Op) -> usize {
+    let (key, value) = match op {
+        Op::Put { key, value } => (key, Some(value)),
+        Op::Delete { key } => (key, None),
+    };
+    let bytes = key.len() + value.as_ref().map_or(0, Vec::len);
+    memtable.insert(key, value);
+    bytes
 }
 
 fn check_len(what: &'static str, bytes: &[u8], max: usize) -> Result<()> {
@@ -208,6 +382,17 @@ fn lock_dir(dir: &Path) -> Result<File> {
 mod tests {
     use super::*;
 
+    fn small(limit: usize) -> Options {
+        Options {
+            memtable_limit: limit,
+            ..Options::default()
+        }
+    }
+
+    fn pairs(db: &Db) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+        db.scan(b"", &[0xff])?.collect()
+    }
+
     #[test]
     fn delete_leaves_a_tombstone_that_survives_replay() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -222,12 +407,136 @@ mod tests {
         assert_eq!(db.memtable.get(&b"k"[..]), Some(&None));
         assert_eq!(db.memtable.get(&b"never-existed"[..]), Some(&None));
         assert_eq!(db.get(b"k")?, None);
-        assert!(db.scan(b"a", b"z")?.is_empty());
-        assert!(db.is_empty());
+        assert!(db.is_empty()?);
 
         db.put(b"k", b"again")?;
         assert_eq!(db.get(b"k")?, Some(b"again".to_vec()));
-        assert_eq!(db.len(), 1);
+        assert_eq!(db.len()?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn deletes_and_overwrites_survive_flush() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // A limit of 1 flushes the previous write before every new one.
+        let mut db = Db::open_with(dir.path(), small(1))?;
+        db.put(b"gone", b"old")?;
+        db.put(b"kept", b"old")?;
+        db.delete(b"gone")?;
+        db.put(b"kept", b"new")?;
+        db.put(b"last", b"x")?;
+        assert_eq!(db.tables.len(), 4);
+        drop(db);
+
+        let db = Db::open(dir.path())?;
+        assert_eq!(db.get(b"gone")?, None);
+        assert_eq!(db.get(b"kept")?, Some(b"new".to_vec()));
+        assert_eq!(db.len()?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn default_options_flush_at_about_4mb() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let options = Options {
+            sync: SyncMode::OsDecides,
+            ..Options::default()
+        };
+        let mut db = Db::open_with(dir.path(), options)?;
+        let value = vec![0u8; 100 * 1024];
+        for i in 0..40 {
+            db.put(format!("k{i:02}").as_bytes(), &value)?;
+        }
+        assert!(db.tables.is_empty(), "flushed below 4 MB");
+        for i in 40..50 {
+            db.put(format!("k{i:02}").as_bytes(), &value)?;
+        }
+        assert_eq!(db.tables.len(), 1);
+        assert_eq!(db.len()?, 50);
+        let found = files::list(dir.path())?;
+        assert_eq!(found.tables.keys().collect::<Vec<_>>(), [&1]);
+        assert_eq!(found.logs.keys().collect::<Vec<_>>(), [&2]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_crash_at_any_flush_step_loses_nothing() -> Result<()> {
+        for step in [
+            FlushStep::TableWritten,
+            FlushStep::TableRenamed,
+            FlushStep::NewLogCreated,
+        ] {
+            let dir = tempfile::tempdir()?;
+            let mut db = Db::open_with(dir.path(), small(64))?;
+            let mut model = BTreeMap::new();
+
+            // Get one good flush in first, so there is an older table.
+            for i in 0..10 {
+                let key = format!("key{i}").into_bytes();
+                db.put(&key, b"0123456789")?;
+                model.insert(key, b"0123456789".to_vec());
+            }
+            assert!(!db.tables.is_empty());
+            db.delete(b"key0")?;
+            model.remove(&b"key0"[..]);
+
+            db.crash_at = Some(step);
+            let mut i = 10;
+            loop {
+                let key = format!("key{i}").into_bytes();
+                if db.put(&key, b"0123456789").is_err() {
+                    break;
+                }
+                model.insert(key, b"0123456789".to_vec());
+                i += 1;
+            }
+            assert!(matches!(db.put(b"x", b"y"), Err(Error::Poisoned)));
+            assert_eq!(pairs(&db)?, model, "{step:?}: before reopening");
+            drop(db);
+
+            let mut db = Db::open_with(dir.path(), small(64))?;
+            assert_eq!(pairs(&db)?, model, "{step:?}: after reopening");
+            assert!(files::list(dir.path())?.unfinished.is_empty());
+
+            // The recovered database keeps working through more flushes.
+            for i in 100..120 {
+                let key = format!("key{i}").into_bytes();
+                db.put(&key, b"after")?;
+                model.insert(key, b"after".to_vec());
+            }
+            drop(db);
+            assert_eq!(pairs(&Db::open(dir.path())?)?, model, "{step:?}: later");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sequence_numbers_continue_after_the_log_is_deleted() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Db::open_with(dir.path(), small(1))?;
+        db.put(b"a", b"1")?;
+        db.put(b"b", b"2")?;
+        drop(db);
+        // Remove the current log, leaving only the flushed table.
+        fs::remove_file(log_path(dir.path(), 2))?;
+        let db = Db::open(dir.path())?;
+        assert_eq!(db.next_seq, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_log_from_before_numbering_is_replayed_and_flushed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Db::open(dir.path())?;
+        db.put(b"old", b"data")?;
+        drop(db);
+        fs::rename(log_path(dir.path(), 1), log_path(dir.path(), 0))?;
+
+        let mut db = Db::open_with(dir.path(), small(1))?;
+        assert_eq!(db.get(b"old")?, Some(b"data".to_vec()));
+        db.put(b"new", b"data")?;
+        assert!(!log_path(dir.path(), 0).exists());
+        assert_eq!(db.len()?, 2);
         Ok(())
     }
 }

@@ -37,7 +37,7 @@ fn oversized_key_is_rejected_and_nothing_is_written() {
 
     let err = db.put(&key, b"v").unwrap_err();
     assert!(matches!(err, Error::TooLarge { what: "key", .. }), "{err}");
-    assert!(db.is_empty());
+    assert!(db.is_empty().unwrap());
     assert!(matches!(db.delete(&key), Err(Error::TooLarge { .. })));
 }
 
@@ -52,7 +52,7 @@ fn oversized_value_is_rejected() {
         matches!(err, Error::TooLarge { what: "value", .. }),
         "{err}"
     );
-    assert!(db.is_empty());
+    assert!(db.is_empty().unwrap());
 }
 
 #[test]
