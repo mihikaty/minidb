@@ -60,7 +60,12 @@ fn crash_child_writer() {
         _ => SyncMode::OsDecides,
     };
 
-    let mut db = Db::open_with(&dir, Options { sync }).unwrap();
+    // A small limit, so kills also land around and during flushes.
+    let options = Options {
+        sync,
+        memtable_limit: 128 * 1024,
+    };
+    let mut db = Db::open_with(&dir, options).unwrap();
     let mut out = std::io::stdout().lock();
     for i in 0..=u64::MAX {
         db.put(&key(round, i), &value(round, i)).unwrap();
@@ -113,8 +118,17 @@ fn crash_recovery_keeps_every_acknowledged_write() {
         }
     }
 
+    let tables = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter(|e| {
+            let path = e.as_ref().unwrap().path();
+            path.extension().is_some_and(|x| x == "sst")
+        })
+        .count();
+    assert!(tables > 0, "no round got as far as a flush");
+
     eprintln!(
-        "{rounds} crash rounds passed; {torn_tails} left a torn record that replay cut off; \
+        "{tables} tables flushed; {rounds} crash rounds passed; {torn_tails} left a torn record that replay cut off; \
          {in_flight_kept} kept the write that was in flight"
     );
 }
@@ -177,19 +191,19 @@ fn verify(db: &Db, acked: &BTreeMap<Vec<u8>, Vec<u8>>, round: u32, last_acked: u
     //    kill: written to the log, but killed before it could print ACK.
     let in_flight = key(round, last_acked + 1);
     let all = db.scan(b"", &[0xff]).unwrap();
-    for (k, v) in &all {
-        if acked.contains_key(k) {
+    for (k, v) in all.map(Result::unwrap) {
+        if acked.contains_key(&k) {
             continue;
         }
         assert_eq!(
             k,
-            &in_flight,
+            in_flight,
             "round {round}: unexpected key {}",
-            String::from_utf8_lossy(k)
+            String::from_utf8_lossy(&k)
         );
         assert_eq!(
             v,
-            &value(round, last_acked + 1),
+            value(round, last_acked + 1),
             "round {round}: in-flight value is wrong"
         );
     }

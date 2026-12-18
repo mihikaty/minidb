@@ -18,9 +18,6 @@ use std::path::Path;
 use crate::error::{Error, Result};
 use record::{Decoded, Record};
 
-/// File name of the log inside the database directory.
-pub(crate) const WAL_FILE_NAME: &str = "wal.log";
-
 /// When to force written data from the OS's cache onto the physical disk.
 ///
 /// The tradeoff in one line: `EveryWrite` survives power loss but each write
@@ -69,29 +66,30 @@ pub(crate) struct Wal {
 }
 
 impl Wal {
-    /// Open (or create) the log in `dir` and replay it.
+    /// Open (or create) the log at `path` and replay it.
     ///
     /// `apply` is called once per record, in order. Returns the open log,
     /// the last sequence number seen (0 for an empty log), and what replay
     /// found.
     pub(crate) fn open(
-        dir: &Path,
+        path: &Path,
         sync: SyncMode,
         mut apply: impl FnMut(Record),
     ) -> Result<(Wal, u64, Recovery)> {
-        let path = dir.join(WAL_FILE_NAME);
         let created = !path.exists();
 
         let mut file = OpenOptions::new()
             .read(true)
             .append(true)
             .create(true)
-            .open(&path)?;
+            .open(path)?;
 
         if created {
             // A new file's *name* lives in the directory, and the directory
             // has to be synced too, or a power cut could lose the file itself.
-            sync_dir(dir)?;
+            if let Some(dir) = path.parent() {
+                sync_dir(dir)?;
+            }
         }
 
         let (len, last_seq, recovery) = replay(&mut file, &mut apply)?;
@@ -104,6 +102,11 @@ impl Wal {
             buf: Vec::new(),
         };
         Ok((wal, last_seq, recovery))
+    }
+
+    /// True once a write has failed and no more are accepted.
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     /// Append one record. When this returns `Ok`, the record is in the log

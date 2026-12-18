@@ -13,7 +13,7 @@
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 
-use minidb_storage::Db;
+use minidb_storage::{Db, Result};
 
 fn main() -> ExitCode {
     let dir = std::env::args()
@@ -31,9 +31,9 @@ fn main() -> ExitCode {
     let mut stdout = io::stdout();
 
     let recovery = db.recovery();
+    // Counting keys reads every table, so it's left to the `len` command.
     println!(
-        "minidb at {dir} ({} keys, replayed {} log records)",
-        db.len(),
+        "minidb at {dir} (replayed {} log records)",
         recovery.records
     );
     if recovery.truncated_bytes > 0 {
@@ -64,20 +64,8 @@ fn main() -> ExitCode {
                 None => println!("(nil)"),
             }),
             ["del", k] => db.delete(k.as_bytes()).map(|()| println!("OK")),
-            ["scan", start, end] => db.scan(start.as_bytes(), end.as_bytes()).map(|rows| {
-                for (k, v) in &rows {
-                    println!(
-                        "{} = {}",
-                        String::from_utf8_lossy(k),
-                        String::from_utf8_lossy(v)
-                    );
-                }
-                println!("({} rows)", rows.len());
-            }),
-            ["len"] => {
-                println!("{}", db.len());
-                Ok(())
-            }
+            ["scan", start, end] => print_scan(&db, start, end),
+            ["len"] => db.len().map(|n| println!("{n}")),
             _ => {
                 println!("unknown command");
                 Ok(())
@@ -89,4 +77,19 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+fn print_scan(db: &Db, start: &str, end: &str) -> Result<()> {
+    let mut rows = 0;
+    for entry in db.scan(start.as_bytes(), end.as_bytes())? {
+        let (k, v) = entry?;
+        println!(
+            "{} = {}",
+            String::from_utf8_lossy(&k),
+            String::from_utf8_lossy(&v)
+        );
+        rows += 1;
+    }
+    println!("({rows} rows)");
+    Ok(())
 }

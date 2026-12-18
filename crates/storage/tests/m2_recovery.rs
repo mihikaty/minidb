@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use minidb_storage::{Db, Error, Options, Recovery, SyncMode};
 
 fn wal_path(dir: &Path) -> PathBuf {
-    dir.join("wal.log")
+    dir.join("000001.log")
 }
 
 /// Writes `n` keys (key00..), closes the database, and returns the size of
@@ -30,8 +30,7 @@ fn write_keys(dir: &Path, n: usize) -> Vec<u64> {
 fn keys_present(db: &Db) -> Vec<String> {
     db.scan(b"", &[0xff])
         .unwrap()
-        .into_iter()
-        .map(|(k, _)| String::from_utf8(k).unwrap())
+        .map(|entry| String::from_utf8(entry.unwrap().0).unwrap())
         .collect()
 }
 
@@ -71,12 +70,12 @@ fn reopen_many_times_keeps_everything() {
     let dir = tempfile::tempdir().unwrap();
     for round in 0..5 {
         let mut db = Db::open(dir.path()).unwrap();
-        assert_eq!(db.len(), round * 10);
+        assert_eq!(db.len().unwrap(), round * 10);
         for i in 0..10 {
             db.put(format!("r{round}-{i}").as_bytes(), b"v").unwrap();
         }
     }
-    assert_eq!(Db::open(dir.path()).unwrap().len(), 50);
+    assert_eq!(Db::open(dir.path()).unwrap().len().unwrap(), 50);
 }
 
 #[test]
@@ -84,6 +83,7 @@ fn os_decides_mode_also_survives_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let options = Options {
         sync: SyncMode::OsDecides,
+        ..Options::default()
     };
     {
         let mut db = Db::open_with(dir.path(), options).unwrap();
@@ -164,7 +164,7 @@ fn writes_after_a_torn_tail_are_readable() {
         db.put(b"after", b"crash").unwrap();
     }
     let db = Db::open(dir.path()).unwrap();
-    assert_eq!(db.len(), 3); // key00, key01, after
+    assert_eq!(db.len().unwrap(), 3); // key00, key01, after
     assert_eq!(db.get(b"after").unwrap(), Some(b"crash".to_vec()));
 }
 

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -22,6 +23,7 @@ pub(crate) struct Reader {
     file: File,
     index: Vec<BlockHandle>,
     max_seq: u64,
+    #[cfg_attr(not(test), allow(dead_code))] // only tests ask for it
     entries: u64,
     /// Data blocks read since open, so tests can check "one per lookup".
     block_reads: AtomicU64,
@@ -91,17 +93,9 @@ impl Reader {
 
         let mut rest = &block[..];
         while !rest.is_empty() {
-            let kind = take(&mut rest, 1)?[0];
-            let key_len = take_u32(&mut rest)? as usize;
-            let value_len = take_u32(&mut rest)? as usize;
-            let entry_key = take(&mut rest, key_len)?;
-            let value = take(&mut rest, value_len)?;
+            let (entry_key, value) = next_entry(&mut rest)?;
             if entry_key == key {
-                return match kind {
-                    KIND_VALUE => Ok(Some(Some(value.to_vec()))),
-                    KIND_TOMBSTONE => Ok(Some(None)),
-                    other => Err(corrupt(format!("unknown entry kind {other}"))),
-                };
+                return Ok(Some(value.map(<[u8]>::to_vec)));
             }
             if entry_key > key {
                 break; // sorted, so it isn't here
@@ -110,19 +104,102 @@ impl Reader {
         Ok(None)
     }
 
+    /// Entries with `start <= key < end` in key order, tombstones included.
+    /// `None` means no upper bound. Blocks are read as the iterator advances,
+    /// so a scan holds only one block per table in memory.
+    pub(crate) fn range(&self, start: &[u8], end: Option<&[u8]>) -> Range<'_> {
+        Range {
+            table: self,
+            next_block: self
+                .index
+                .partition_point(|b| b.last_key.as_slice() < start),
+            buffered: VecDeque::new(),
+            start: start.to_vec(),
+            end: end.map(<[u8]>::to_vec),
+        }
+    }
+
     /// The newest WAL sequence number stored in this table.
     pub(crate) fn max_seq(&self) -> u64 {
         self.max_seq
     }
 
     /// Number of entries, tombstones included.
+    #[cfg(test)]
     pub(crate) fn entries(&self) -> u64 {
         self.entries
     }
 
     /// Data blocks read since the table was opened.
+    #[cfg(test)]
     pub(crate) fn block_reads(&self) -> u64 {
         self.block_reads.load(Ordering::Relaxed)
+    }
+}
+
+/// Iterator over part of one table. See [`Reader::range`].
+pub(crate) struct Range<'a> {
+    table: &'a Reader,
+    next_block: usize,
+    buffered: VecDeque<(Vec<u8>, Value)>,
+    start: Vec<u8>,
+    end: Option<Vec<u8>>,
+}
+
+impl Range<'_> {
+    fn load_block(&mut self, i: usize) -> Result<()> {
+        let handle = &self.table.index[i];
+        self.table.block_reads.fetch_add(1, Ordering::Relaxed);
+        let block = read_checked(&self.table.file, handle.offset, handle.len, "data block")?;
+        let mut rest = &block[..];
+        while !rest.is_empty() {
+            let (key, value) = next_entry(&mut rest)?;
+            if key >= self.start.as_slice() {
+                self.buffered
+                    .push_back((key.to_vec(), value.map(<[u8]>::to_vec)));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Iterator for Range<'_> {
+    type Item = Result<(Vec<u8>, Value)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.buffered.is_empty() {
+            let i = self.next_block;
+            if i >= self.table.index.len() {
+                return None;
+            }
+            self.next_block += 1;
+            if let Err(e) = self.load_block(i) {
+                self.next_block = self.table.index.len();
+                return Some(Err(e));
+            }
+        }
+        let (key, value) = self.buffered.pop_front()?;
+        if self.end.as_ref().is_some_and(|end| key >= *end) {
+            // Sorted, so nothing later is in range either.
+            self.buffered.clear();
+            self.next_block = self.table.index.len();
+            return None;
+        }
+        Some(Ok((key, value)))
+    }
+}
+
+/// Decode one entry from the front of a block.
+fn next_entry<'a>(rest: &mut &'a [u8]) -> Result<(&'a [u8], Option<&'a [u8]>)> {
+    let kind = take(rest, 1)?[0];
+    let key_len = take_u32(rest)? as usize;
+    let value_len = take_u32(rest)? as usize;
+    let key = take(rest, key_len)?;
+    let value = take(rest, value_len)?;
+    match kind {
+        KIND_VALUE => Ok((key, Some(value))),
+        KIND_TOMBSTONE => Ok((key, None)),
+        other => Err(corrupt(format!("unknown entry kind {other}"))),
     }
 }
 

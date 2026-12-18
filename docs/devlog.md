@@ -64,3 +64,16 @@ Short notes as I go: what I built, what broke, what I learned. These become the 
   - Positional reads, so concurrent `get`s don't share a file cursor.
 - **Learned:**
 - **Next:** 3.4, flush: numbered WAL files, size trigger, crash injection at each step. Then 3.5, merged reads, where `len` becomes `Result<usize>` and `scan` an iterator.
+
+### 2026-12-17 (flush and merged reads)
+- **Did:** Task 3.4 and 3.5. Flush, numbered logs, reads merged across the memtable and tables, random test against a `BTreeMap`. Task 3 is done.
+- **Decisions:**
+  - Flush is synchronous and runs before the write that follows a full memtable, so a failed flush means that write did not happen.
+  - Any failed flush refuses further writes until reopen: the current log may already be covered by a table.
+  - Table `N` is flushed from log `N`, so on open logs numbered `N` or lower are deleted.
+  - The limit counts every byte written, overwrites included, which bounds replay time.
+  - The old `wal.log` is treated as log 0.
+  - `scan` returns an iterator that borrows the database; `len` and `is_empty` return `Result` and merge everything.
+  - Injected errors test each flush step. They don't simulate power loss.
+- **Learned:**
+- **Next:** Task 4: manifest, compaction, bloom filters.

@@ -15,7 +15,7 @@ cargo run -p minidb-cli             # REPL, stores data in ./data
 ```
 
 ```
-minidb at data (0 keys, replayed 0 log records)
+minidb at data (replayed 0 log records)
 > put name mihika
 OK
 > get name
@@ -27,7 +27,7 @@ Data is kept on disk, so `get name` still works after restarting the REPL.
 
 ## Durability
 
-Every `put` and `delete` is appended to the write-ahead log (`wal.log`) before it changes anything in memory. When `put` returns `Ok`, the write survives a crash.
+Every `put` and `delete` is appended to the write-ahead log (`000001.log`, numbered up with each flush) before it changes anything in memory. When `put` returns `Ok`, the write survives a crash.
 
 `SyncMode` controls how far "survives" goes:
 
@@ -37,10 +37,16 @@ Every `put` and `delete` is appended to the write-ahead log (`wal.log`) before i
 | `SyncMode::OsDecides` | Yes | No: the last few seconds can be lost | Much faster |
 
 ```rust
-let db = Db::open_with("data", Options { sync: SyncMode::OsDecides })?;
+let db = Db::open_with("data", Options { sync: SyncMode::OsDecides, ..Options::default() })?;
 ```
 
 On open, the log is replayed to rebuild the in-memory table. A crash mid-write can leave a partial record at the end of the log; replay cuts it off and reports it in `db.recovery()`. Damage anywhere else in the log is reported as `Error::Corruption` and the database refuses to open, rather than silently dropping data.
+
+### Flushing
+
+After about 4 MB of writes (`Options::memtable_limit`), the memtable is written out as a sorted table (`000001.sst`), a new log is started and the old one is deleted. Table `N` holds log `N`, so after a crash any log numbered `N` or lower is known to be redundant. A table gets its real name only after it has been fsynced.
+
+`get` checks the memtable and then tables from newest to oldest. `scan` merges all of them and returns an iterator. There is no compaction yet, so reads slow down as tables pile up, and every table holds a file open.
 
 **How this is tested:** `tests/m2_crash.rs` starts a separate process that writes as fast as it can, kills it with SIGKILL at a different moment each round, reopens the database and checks that every write the process reported as done is present with the right value. `tests/m2_recovery.rs` cuts the log at every possible byte, garbles the last record, pads it with zeros and corrupts the middle, and checks each case. The crash test covers process crashes, not power loss; testing power loss needs a VM or a fault-injecting filesystem.
 
@@ -110,14 +116,14 @@ Each milestone ends with passing tests and a tagged commit.
 - ✓ Crash test: a child process is killed with SIGKILL mid-write, repeatedly, and every acknowledged write must survive
 - ✓ A `LOCK` file stops two processes from opening the same database
 
-### M3 — SSTables + flush (week 3) ← **current**
-- ✓ Tombstones in the memtable: a delete is remembered, not forgotten
-- ✓ SSTable writer and reader: ~4 KB checksummed data blocks, block index, footer; one block read per lookup (see `crates/storage/src/sst/mod.rs`). Not used by `Db` until flush lands
-- Freeze the memtable at a size limit and flush to an immutable sorted `.sst` file
-- Read path: memtable → newest SSTable → oldest
-- MANIFEST file tracking live SSTables
+### M3 — SSTables + flush (week 3) ✓ done
+- ✓ Tombstones, so deletes survive a flush
+- ✓ SSTable writer and reader: ~4 KB checksummed data blocks, block index, footer; one block read per lookup (see `crates/storage/src/sst/mod.rs`)
+- ✓ Flush at ~4 MB, with a crash injected at each step
+- ✓ Merged reads: memtable then newest table first; `scan` is a k-way merge, checked against a `BTreeMap` with random operations
 
-### M4 — Compaction + bloom filters + benchmarks (week 4)
+### M4 — Compaction + bloom filters + benchmarks (week 4) ← **current**
+- MANIFEST file tracking live SSTables
 - Merge SSTables, dropping overwritten keys and old tombstones
 - Bloom filter per SSTable to skip files on reads
 - `criterion` benchmarks: write throughput, read latency (p50/p99), bloom filter effectiveness
