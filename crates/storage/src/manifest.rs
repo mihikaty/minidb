@@ -78,7 +78,8 @@ struct State {
     /// `None` until the first flush.
     flushed_log: Option<u64>,
     /// The highest table ID ever added, including tables since removed.
-    last_table_id: u64,
+    /// `None` until the first table, so that table 0 is a valid first ID.
+    last_table_id: Option<u64>,
 }
 
 impl State {
@@ -88,14 +89,11 @@ impl State {
         for &change in edit {
             match change {
                 Change::AddTable(id) => {
-                    if id <= self.last_table_id {
-                        return Err(corrupt(format!(
-                            "table {id} added after table {}",
-                            self.last_table_id
-                        )));
+                    if let Some(last) = self.last_table_id.filter(|&last| id <= last) {
+                        return Err(corrupt(format!("table {id} added after table {last}")));
                     }
                     self.tables.insert(id);
-                    self.last_table_id = id;
+                    self.last_table_id = Some(id);
                 }
                 Change::RemoveTable(id) => {
                     if !self.tables.remove(&id) {
@@ -235,7 +233,7 @@ impl Manifest {
     /// The ID for the next table. Higher than every ID ever recorded, so an ID
     /// in the manifest always means one particular table.
     pub(crate) fn next_table_id(&self) -> u64 {
-        self.state.last_table_id + 1
+        self.state.last_table_id.map_or(1, |last| last + 1)
     }
 }
 
@@ -267,6 +265,15 @@ fn check_never_compacted(ids: &[u64]) -> Result<()> {
 fn create(dir: &Path, tables: impl Iterator<Item = u64>) -> Result<()> {
     let mut ids: Vec<u64> = tables.collect();
     ids.sort_unstable();
+
+    // Check the list before writing anything, so a bad one can't leave a
+    // manifest behind that fails every later open.
+    let mut check = Vec::new();
+    if let Some(&newest) = ids.last() {
+        check.extend(ids.iter().copied().map(Change::AddTable));
+        check.push(Change::FlushedLog(newest));
+    }
+    State::default().apply(&check)?;
 
     let mut bytes = MAGIC.to_vec();
     bytes.extend_from_slice(&VERSION.to_le_bytes());
@@ -417,6 +424,26 @@ mod tests {
         assert_eq!(manifest.last_seq(), 20);
         assert_eq!(manifest.flushed_log(), Some(2));
         assert_eq!(manifest.next_table_id(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn table_zero_is_a_valid_first_table() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut manifest = open(dir.path())?;
+        assert_eq!(manifest.next_table_id(), 1);
+        manifest.append(&[AddTable(0), FlushedLog(0)])?;
+        assert_eq!(manifest.next_table_id(), 1);
+        // IDs still can't repeat or go backwards.
+        assert!(manifest.append(&[AddTable(0)]).is_err());
+        drop(manifest);
+        assert_eq!(open(dir.path())?.tables(), &BTreeSet::from([0]));
+
+        // Adopting a pre-manifest database whose only table is 0.
+        let old = tempfile::tempdir()?;
+        let adopted = Manifest::open(old.path(), [0].into_iter())?;
+        assert_eq!(adopted.tables(), &BTreeSet::from([0]));
+        assert_eq!(adopted.flushed_log(), Some(0));
         Ok(())
     }
 

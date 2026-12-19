@@ -118,3 +118,27 @@ fn a_database_from_before_the_manifest_still_opens() -> Result<()> {
     assert_eq!(open(dir.path())?.len()?, 4);
     Ok(())
 }
+
+/// Before numbered logs, the first flush came from `wal.log` (log 0) and made
+/// table 0. Build that layout and check it still opens, twice.
+#[test]
+fn a_database_whose_first_table_is_numbered_zero_still_opens() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = open(dir.path())?;
+    db.put(b"a", b"1")?; // flushed into table 1 by the next write
+    db.put(b"b", b"2")?; // stays in log 2
+    drop(db);
+    fs::remove_file(dir.path().join("MANIFEST"))?;
+    fs::rename(table(dir.path(), 1), table(dir.path(), 0))?;
+    fs::rename(dir.path().join("000002.log"), dir.path().join("000001.log"))?;
+
+    let mut db = open(dir.path())?;
+    assert_eq!(db.get(b"a")?, Some(b"1".to_vec()));
+    assert_eq!(db.get(b"b")?, Some(b"2".to_vec()));
+    db.put(b"c", b"3")?;
+    drop(db);
+
+    // The manifest written on the first open has to be readable too.
+    assert_eq!(open(dir.path())?.len()?, 3);
+    Ok(())
+}

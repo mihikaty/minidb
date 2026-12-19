@@ -119,3 +119,11 @@ Short notes as I go: what I built, what broke, what I learned. These become the 
 - **Measured:** With a pause of 20 ms after every 1000 writes, the slowest write went from about 160 ms to 9–28 ms. Writing flat out, it went from 156–231 ms to 101–139 ms, because writes then wait for compaction to catch up.
 - **Learned:**
 - **Next:** 4.4, a bloom filter per table.
+
+### 2026-12-19 (review fix)
+- **Did:** Fixed a bug found when reviewing the Task 4.1 PR. A database whose first flush came from the old `wal.log` has a table numbered 0, and the manifest rejected it ("table 0 added after table 0"), leaving a manifest behind that failed every later open.
+- **Decisions:**
+  - The manifest tracks the highest table ID as an `Option`, so 0 is a valid first ID.
+  - The list of tables is checked before a new manifest is written, so a bad list can't leave a broken file behind.
+- **Learned:** The 4.1 migration test only used table numbers from 1 up. Edge values (0, empty, maximum) need their own cases.
+- **Next:** 4.4, a bloom filter per table.
