@@ -1,15 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
-use crate::files::{self, log_path, table_path};
+use crate::files::{self, log_path, table_path, Listing};
+use crate::manifest::{Change, Manifest};
 use crate::merge::{Scan, Source};
 use crate::sst;
 use crate::value::Value;
 use crate::wal::record::{Op, Record, MAX_KEY_LEN, MAX_VALUE_LEN};
-use crate::wal::{sync_dir, Recovery, SyncMode, Wal};
+use crate::wal::{Recovery, SyncMode, Wal};
 
 /// Name of the lock file inside the database directory.
 const LOCK_FILE_NAME: &str = "LOCK";
@@ -41,8 +42,10 @@ enum FlushStep {
     TableWritten,
     /// The table is durable; the old log is still the current one.
     TableRenamed,
-    /// The new log exists; the old one hasn't been deleted.
+    /// The new log exists; the manifest doesn't list the table yet.
     NewLogCreated,
+    /// The manifest lists the table; the old log hasn't been deleted.
+    ManifestUpdated,
 }
 
 /// The database handle.
@@ -65,6 +68,8 @@ pub struct Db {
     memtable_bytes: usize,
     /// Flushed tables, oldest first.
     tables: Vec<sst::Reader>,
+    /// The record on disk of which tables are live.
+    manifest: Manifest,
     wal: Wal,
     log_number: u64,
     /// Sequence number for the next write. Starts after the last one in the
@@ -97,31 +102,26 @@ impl Db {
 
         let lock = lock_dir(&dir)?;
         let mut found = files::list(&dir)?;
+        let mut manifest = Manifest::open(&dir, found.tables.keys().copied())?;
 
-        for path in &found.unfinished {
-            fs::remove_file(path)?;
-        }
-
+        // Check the tables before deleting anything, so if one is missing or
+        // damaged, every file is still there to repair from.
         let mut tables = Vec::new();
         let mut last_seq = 0;
-        for path in found.tables.values() {
+        for &id in manifest.tables() {
+            let path = found.tables.get(&id).ok_or_else(|| {
+                Error::Corruption(format!("the manifest lists table {id}, but it is missing"))
+            })?;
             let table = sst::Reader::open(path)?;
             last_seq = last_seq.max(table.max_seq());
             tables.push(table);
         }
+        check_unlisted_tables(&found, &manifest)?;
 
-        // A crash can leave behind logs that a table already covers.
-        let flushed = found.tables.keys().next_back().copied();
-        if let Some(flushed) = flushed {
-            // Make sure the table's name is on disk before deleting the only
-            // other copy of its data.
-            sync_dir(&dir)?;
-            let newer = found.logs.split_off(&(flushed + 1));
-            for path in found.logs.values() {
-                fs::remove_file(path)?;
-            }
-            found.logs = newer;
-        }
+        manifest.settle()?;
+        let flushed = manifest.flushed_log();
+        remove_leftovers(&found, manifest.tables(), flushed)?;
+        found.logs.retain(|&number, _| Some(number) > flushed);
 
         // Replay what's left, oldest first. The newest stays open for writes.
         let log_number = found
@@ -153,6 +153,7 @@ impl Db {
             memtable,
             memtable_bytes,
             tables,
+            manifest,
             wal,
             log_number,
             next_seq: last_seq + 1,
@@ -293,10 +294,13 @@ impl Db {
     /// Turn the memtable into a table and start a new log.
     ///
     /// Each step leaves the directory in a state that `open_with` can recover
-    /// from, so a crash between any two of them loses nothing.
+    /// from, so a crash between any two of them loses nothing. Step 4 is the
+    /// moment the flush "happens": before it, a reopen ignores the table and
+    /// replays the old log; after it, a reopen uses the table.
     fn flush(&mut self) -> Result<()> {
         // 1. Write the table under a temporary name.
-        let path = table_path(&self.dir, self.log_number);
+        let id = self.manifest.next_table_id();
+        let path = table_path(&self.dir, id);
         let mut writer = sst::Writer::create(&path)?;
         for (key, value) in &self.memtable {
             writer.add(key, value.as_deref())?;
@@ -308,12 +312,19 @@ impl Db {
         self.crash_point(FlushStep::TableRenamed)?;
         let table = sst::Reader::open(&path)?;
 
-        // 3. Start the next log.
+        // 3. Start the next log. Doing this before step 4 means the log after
+        //    the last flushed one always exists (`check_unlisted_tables`
+        //    relies on that).
         let next = self.log_number + 1;
         let (wal, _, _) = Wal::open(&log_path(&self.dir, next), self.options.sync, |_| {})?;
         self.crash_point(FlushStep::NewLogCreated)?;
 
-        // 4. Delete the logs the table has replaced.
+        // 4. Record the table and the log it replaces, in one edit.
+        self.manifest
+            .append(&[Change::AddTable(id), Change::FlushedLog(self.log_number)])?;
+        self.crash_point(FlushStep::ManifestUpdated)?;
+
+        // 5. Delete the logs the table has replaced.
         for (number, path) in files::list(&self.dir)?.logs {
             if number <= self.log_number {
                 fs::remove_file(path)?;
@@ -337,6 +348,47 @@ impl Db {
         let _ = step;
         Ok(())
     }
+}
+
+/// Make sure that tables the manifest doesn't list are safe to delete.
+///
+/// Normally they are leftovers: a crash came before the edit that would have
+/// listed them, so the data is still in the log. But if the manifest's last
+/// edit was damaged *after* a flush finished, the file looks the same as a torn
+/// write, and the table it listed is the only copy of its data. The logs tell
+/// the two apart: the first log that still needs replaying must be the one
+/// right after the last flushed log. If that one is gone, its flush finished.
+fn check_unlisted_tables(found: &Listing, manifest: &Manifest) -> Result<()> {
+    let Some(id) = found
+        .tables
+        .keys()
+        .find(|id| !manifest.tables().contains(id))
+    else {
+        return Ok(());
+    };
+    let flushed = manifest.flushed_log();
+    let expected = flushed.map_or(1, |n| n + 1);
+    let oldest = found.logs.keys().find(|&&n| Some(n) > flushed);
+    // `<=` because a database from before numbered logs starts at log 0.
+    if oldest.is_some_and(|&n| n <= expected) {
+        return Ok(());
+    }
+    Err(Error::Corruption(format!(
+        "table {id} is not in the manifest, and log {expected} is missing, \
+         so the manifest may have lost an edit"
+    )))
+}
+
+/// Delete files a crash left behind: half-written tables, tables the manifest
+/// doesn't list, and logs that tables already cover.
+fn remove_leftovers(found: &Listing, live: &BTreeSet<u64>, flushed: Option<u64>) -> Result<()> {
+    let unlisted = found.tables.iter().filter(|(id, _)| !live.contains(id));
+    let covered = found.logs.iter().filter(|(&n, _)| Some(n) <= flushed);
+    let paths = unlisted.chain(covered).map(|(_, path)| path);
+    for path in paths.chain(&found.unfinished) {
+        fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 /// Apply one logged operation to the memtable and return the key and value
@@ -391,6 +443,20 @@ mod tests {
 
     fn pairs(db: &Db) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
         db.scan(b"", &[0xff])?.collect()
+    }
+
+    /// The directory holds the manifest's tables, the current log, and no
+    /// leftovers.
+    fn assert_only_live_files(db: &Db) -> Result<()> {
+        let found = files::list(&db.dir)?;
+        assert!(found.unfinished.is_empty());
+        assert!(found.tables.keys().eq(db.manifest.tables()));
+        assert!(found
+            .logs
+            .keys()
+            .all(|&n| Some(n) > db.manifest.flushed_log()));
+        assert!(found.logs.contains_key(&db.log_number));
+        Ok(())
     }
 
     #[test]
@@ -465,6 +531,7 @@ mod tests {
             FlushStep::TableWritten,
             FlushStep::TableRenamed,
             FlushStep::NewLogCreated,
+            FlushStep::ManifestUpdated,
         ] {
             let dir = tempfile::tempdir()?;
             let mut db = Db::open_with(dir.path(), small(64))?;
@@ -496,7 +563,7 @@ mod tests {
 
             let mut db = Db::open_with(dir.path(), small(64))?;
             assert_eq!(pairs(&db)?, model, "{step:?}: after reopening");
-            assert!(files::list(dir.path())?.unfinished.is_empty());
+            assert_only_live_files(&db)?;
 
             // The recovered database keeps working through more flushes.
             for i in 100..120 {
@@ -537,6 +604,45 @@ mod tests {
         db.put(b"new", b"data")?;
         assert!(!log_path(dir.path(), 0).exists());
         assert_eq!(db.len()?, 2);
+        Ok(())
+    }
+
+    /// The manifest write itself can be cut short. Stop a flush right after
+    /// that write, then cut the file at every byte of the new edit.
+    #[test]
+    fn a_torn_manifest_edit_loses_nothing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manifest = dir.path().join("MANIFEST");
+        let mut db = Db::open_with(dir.path(), small(1))?;
+        db.put(b"a", b"1")?;
+        db.put(b"b", b"2")?; // flushes a
+        let before = fs::read(&manifest)?.len();
+        db.crash_at = Some(FlushStep::ManifestUpdated);
+        assert!(db.put(b"c", b"3").is_err()); // flushes b, then "crashes"
+        let model = pairs(&db)?;
+        assert_eq!(model.len(), 2);
+        drop(db);
+        let after = fs::read(&manifest)?.len();
+        assert!(after > before);
+
+        for cut in before..=after {
+            let copy = tempfile::tempdir()?;
+            for entry in fs::read_dir(dir.path())? {
+                let entry = entry?;
+                fs::copy(entry.path(), copy.path().join(entry.file_name()))?;
+            }
+            let file = OpenOptions::new()
+                .write(true)
+                .open(copy.path().join("MANIFEST"))?;
+            file.set_len(cut as u64)?;
+
+            let mut db = Db::open_with(copy.path(), small(1))?;
+            assert_eq!(pairs(&db)?, model, "cut at {cut}");
+            assert_only_live_files(&db)?;
+            db.put(b"later", b"x")?;
+            drop(db);
+            assert_eq!(Db::open(copy.path())?.len()?, 3, "cut at {cut}");
+        }
         Ok(())
     }
 }

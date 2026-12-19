@@ -44,7 +44,13 @@ On open, the log is replayed to rebuild the in-memory table. A crash mid-write c
 
 ### Flushing
 
-After about 4 MB of writes (`Options::memtable_limit`), the memtable is written out as a sorted table (`000001.sst`), a new log is started and the old one is deleted. Table `N` holds log `N`, so after a crash any log numbered `N` or lower is known to be redundant. A table gets its real name only after it has been fsynced.
+After about 4 MB of writes (`Options::memtable_limit`), the memtable is written out as a sorted table (`000001.sst`), a new log is started, the table is recorded in the manifest, and the old log is deleted. A table gets its real name only after it has been fsynced.
+
+### The manifest
+
+`MANIFEST` is an append-only log of edits: "added table 5", "removed tables 1 and 2", "logs up to 7 are flushed". Replaying it on open gives the set of live tables. Each edit has one checksum, so it applies completely or not at all; that is what will let compaction swap several tables at once.
+
+Files are created before the edit that mentions them and deleted after the edit that makes them unnecessary. So a crash can only leave extra files, and open deletes any table the manifest doesn't list. If a listed table is missing, or the manifest seems to have lost an edit whose log is already gone, the database refuses to open.
 
 `get` checks the memtable and then tables from newest to oldest. `scan` merges all of them and returns an iterator. There is no compaction yet, so reads slow down as tables pile up, and every table holds a file open.
 
@@ -123,7 +129,7 @@ Each milestone ends with passing tests and a tagged commit.
 - ✓ Merged reads: memtable then newest table first; `scan` is a k-way merge, checked against a `BTreeMap` with random operations
 
 ### M4 — Compaction + bloom filters + benchmarks (week 4) ← **current**
-- MANIFEST file tracking live SSTables
+- ✓ MANIFEST file tracking live SSTables, replayed on open; leftovers from a crash are deleted (see `crates/storage/src/manifest.rs`)
 - Merge SSTables, dropping overwritten keys and old tombstones
 - Bloom filter per SSTable to skip files on reads
 - `criterion` benchmarks: write throughput, read latency (p50/p99), bloom filter effectiveness

@@ -4,10 +4,12 @@
 //! Task 2: a write-ahead log, so every successful write survives a crash.
 //! Task 3: the memtable is flushed to SSTables, sorted immutable tables on
 //! disk, and reads merge the two.
+//! Task 4: a manifest records which tables are live.
 
 mod db;
 mod error;
 mod files;
+mod manifest;
 mod merge;
 mod sst;
 mod value;

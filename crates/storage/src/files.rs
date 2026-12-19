@@ -1,8 +1,9 @@
 //! Names of the files in a database directory.
 //!
 //! - `000007.log` is a write-ahead log.
-//! - `000007.sst` is the table flushed from log 7. So once it exists, every
-//!   log numbered 7 or lower is redundant.
+//! - `000007.sst` is table 7. It only counts if the manifest lists it. Table
+//!   and log numbers are separate: table 7 needn't come from log 7.
+//! - `MANIFEST` lists the live tables and says which logs they cover.
 //! - `000007.sst.tmp` is a table that was never finished.
 //! - `wal.log` is the single log used before flushing existed. It counts as
 //!   log 0, so databases written by that version still open.
