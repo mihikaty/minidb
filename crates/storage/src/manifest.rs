@@ -1,0 +1,408 @@
+//! The manifest: the list of which tables make up the database.
+//!
+//! Without it, "which tables are live?" could only be answered by listing the
+//! directory, and a directory can't change two names at once. Compaction
+//! replaces several tables with new ones, and a crash halfway must leave
+//! either the old set or the new set, never a mix. The manifest gives us that:
+//! one change to the set is one checksummed record, so it's there or it isn't.
+//!
+//! ```text
+//! file:    magic (8 bytes) | version u32 | edit edit ...
+//! edit:    crc32c u32 | length u32 | change change ...
+//! change:  tag u8 | number u64
+//! ```
+//!
+//! - All integers are little-endian. `length` counts the bytes of changes, and
+//!   `crc32c` covers the length and the changes, as in the WAL.
+//! - Tags: 1 adds a table, 2 removes a table, 3 says every log up to and
+//!   including `number` has been flushed into tables.
+//! - The file is only ever appended to. Replaying it from the start gives the
+//!   current set.
+//!
+//! The rule that makes crashes safe: files are created *before* the edit that
+//! mentions them, and deleted *after* the edit that makes them unnecessary.
+//! So a crash can only leave extra files behind, never missing ones.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use crate::error::{Error, Result};
+use crate::wal::sync_dir;
+
+const FILE_NAME: &str = "MANIFEST";
+const TMP_NAME: &str = "MANIFEST.tmp";
+
+const MAGIC: &[u8; 8] = b"minimft\0";
+const VERSION: u32 = 1;
+const FILE_HEADER_LEN: usize = 8 + 4;
+
+const EDIT_HEADER_LEN: usize = 4 + 4; // crc32c + length
+const CHANGE_LEN: usize = 1 + 8; // tag + number
+
+const TAG_ADD_TABLE: u8 = 1;
+const TAG_REMOVE_TABLE: u8 = 2;
+const TAG_FLUSHED_LOG: u8 = 3;
+
+/// One change to the database's files. An edit is a list of these that takes
+/// effect all together or not at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Change {
+    AddTable(u64),
+    /// Compaction (Task 4.2) is the first thing to write these. Replay
+    /// understands them already, so the file format won't have to change.
+    #[cfg_attr(not(test), allow(dead_code))]
+    RemoveTable(u64),
+    /// Every log with this number or lower is covered by tables.
+    FlushedLog(u64),
+}
+
+/// What the edits add up to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct State {
+    tables: BTreeSet<u64>,
+    /// `None` until the first flush.
+    flushed_log: Option<u64>,
+    /// The highest table ID ever added, including tables since removed.
+    last_table_id: u64,
+}
+
+impl State {
+    /// Apply one edit. An edit that contradicts the ones before it means a bug
+    /// or damage, so it's an error rather than something to guess about.
+    fn apply(&mut self, edit: &[Change]) -> Result<()> {
+        for &change in edit {
+            match change {
+                Change::AddTable(id) => {
+                    if id <= self.last_table_id {
+                        return Err(corrupt(format!(
+                            "table {id} added after table {}",
+                            self.last_table_id
+                        )));
+                    }
+                    self.tables.insert(id);
+                    self.last_table_id = id;
+                }
+                Change::RemoveTable(id) => {
+                    if !self.tables.remove(&id) {
+                        return Err(corrupt(format!("removed table {id}, which isn't live")));
+                    }
+                }
+                Change::FlushedLog(number) => {
+                    if self.flushed_log.is_some_and(|old| number <= old) {
+                        return Err(corrupt(format!("log {number} flushed twice")));
+                    }
+                    self.flushed_log = Some(number);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The open manifest file and the state it describes.
+#[derive(Debug)]
+pub(crate) struct Manifest {
+    dir: PathBuf,
+    file: File,
+    state: State,
+    /// Length of the complete edits. Anything after it is a torn write.
+    valid_len: u64,
+}
+
+impl Manifest {
+    /// Read the manifest in `dir`, creating it if there isn't one.
+    ///
+    /// `existing_tables` is only used when creating. A database written before
+    /// the manifest existed has tables but no list of them; back then every
+    /// `.sst` file was live and table N covered log N.
+    ///
+    /// Opening never modifies an existing manifest. Call [`Manifest::settle`]
+    /// before relying on it to delete anything.
+    pub(crate) fn open(dir: &Path, existing_tables: impl Iterator<Item = u64>) -> Result<Self> {
+        let path = dir.join(FILE_NAME);
+        if !path.exists() {
+            create(dir, existing_tables)?;
+        }
+
+        let mut file = OpenOptions::new().read(true).append(true).open(&path)?;
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)?;
+        let (state, valid_len) = replay(&data)?;
+
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            file,
+            state,
+            valid_len: valid_len as u64,
+        })
+    }
+
+    /// Cut off a torn last edit and force everything else to disk.
+    ///
+    /// The fsync matters even when nothing is torn. If the last process died
+    /// between writing an edit and syncing it, we can read that edit, but only
+    /// from the OS's cache. Deleting a log because of it, and then losing
+    /// power, would lose both copies of the data.
+    pub(crate) fn settle(&mut self) -> Result<()> {
+        if self.file.metadata()?.len() > self.valid_len {
+            self.file.set_len(self.valid_len)?;
+        }
+        self.file.sync_all()?;
+        sync_dir(&self.dir)
+    }
+
+    /// Append one edit. When this returns `Ok` the edit is on disk, whatever
+    /// the database's `SyncMode`: the caller is about to delete files because
+    /// of it, so "probably saved" isn't good enough.
+    ///
+    /// After an error the edit may or may not be in the file. The caller must
+    /// stop writing until the database is reopened and the file is read again.
+    pub(crate) fn append(&mut self, edit: &[Change]) -> Result<()> {
+        // Work out the new state first, so an invalid edit is never written.
+        let mut state = self.state.clone();
+        state.apply(edit)?;
+
+        let bytes = encode(edit);
+        self.file.write_all(&bytes)?;
+        self.file.sync_data()?;
+
+        self.valid_len += bytes.len() as u64;
+        self.state = state;
+        Ok(())
+    }
+
+    /// IDs of the live tables, oldest first.
+    pub(crate) fn tables(&self) -> &BTreeSet<u64> {
+        &self.state.tables
+    }
+
+    /// Logs with this number or lower are redundant.
+    pub(crate) fn flushed_log(&self) -> Option<u64> {
+        self.state.flushed_log
+    }
+
+    /// The ID for the next table. Higher than every ID ever recorded, so an ID
+    /// in the manifest always means one particular table.
+    pub(crate) fn next_table_id(&self) -> u64 {
+        self.state.last_table_id + 1
+    }
+}
+
+/// Write a new manifest listing `tables`.
+///
+/// It's written under a temporary name and renamed, like a table, so a file
+/// called `MANIFEST` always has a complete header and first edit.
+fn create(dir: &Path, tables: impl Iterator<Item = u64>) -> Result<()> {
+    let mut ids: Vec<u64> = tables.collect();
+    ids.sort_unstable();
+
+    let mut bytes = MAGIC.to_vec();
+    bytes.extend_from_slice(&VERSION.to_le_bytes());
+    if let Some(&newest) = ids.last() {
+        let mut edit: Vec<Change> = ids.into_iter().map(Change::AddTable).collect();
+        edit.push(Change::FlushedLog(newest));
+        bytes.extend_from_slice(&encode(&edit));
+    }
+
+    let tmp = dir.join(TMP_NAME);
+    let mut file = File::create(&tmp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, dir.join(FILE_NAME))?;
+    sync_dir(dir)
+}
+
+/// Rebuild the state from the file's bytes. Also returns how many bytes hold
+/// complete edits.
+///
+/// A bad edit with nothing valid after it is a torn write: the crash came
+/// before `append` returned, so nothing was deleted because of it and it's
+/// safe to ignore. A bad edit with a valid one after it can't be torn, so it's
+/// corruption.
+fn replay(data: &[u8]) -> Result<(State, usize)> {
+    let header = data
+        .get(..FILE_HEADER_LEN)
+        .ok_or_else(|| corrupt("file is shorter than its header"))?;
+    if !header.starts_with(MAGIC) {
+        return Err(corrupt("bad magic number"));
+    }
+    if header[MAGIC.len()..] != VERSION.to_le_bytes() {
+        return Err(corrupt("unknown version"));
+    }
+
+    let mut state = State::default();
+    let mut offset = FILE_HEADER_LEN;
+    while offset < data.len() {
+        let rest = &data[offset..];
+        let Some((changes, used)) = checked_edit(rest) else {
+            if let Some(at) = (1..rest.len()).find(|&at| checked_edit(&rest[at..]).is_some()) {
+                return Err(corrupt(format!(
+                    "edit at byte {offset} is damaged, but a valid one follows at byte {}",
+                    offset + at
+                )));
+            }
+            break;
+        };
+        state.apply(&decode(changes)?)?;
+        offset += used;
+    }
+    Ok((state, offset))
+}
+
+fn encode(edit: &[Change]) -> Vec<u8> {
+    let mut covered = ((edit.len() * CHANGE_LEN) as u32).to_le_bytes().to_vec();
+    for &change in edit {
+        let (tag, number) = match change {
+            Change::AddTable(id) => (TAG_ADD_TABLE, id),
+            Change::RemoveTable(id) => (TAG_REMOVE_TABLE, id),
+            Change::FlushedLog(number) => (TAG_FLUSHED_LOG, number),
+        };
+        covered.push(tag);
+        covered.extend_from_slice(&number.to_le_bytes());
+    }
+    let mut out = crc32c::crc32c(&covered).to_le_bytes().to_vec();
+    out.extend_from_slice(&covered);
+    out
+}
+
+/// If `buf` starts with a complete edit whose checksum matches, return its
+/// changes (still encoded) and the edit's total length.
+fn checked_edit(buf: &[u8]) -> Option<(&[u8], usize)> {
+    let (crc, covered) = buf.split_first_chunk::<4>()?;
+    let (len, _) = covered.split_first_chunk::<4>()?;
+    let total = EDIT_HEADER_LEN.checked_add(u32::from_le_bytes(*len) as usize)?;
+    let changes = buf.get(EDIT_HEADER_LEN..total)?;
+    let matches = crc32c::crc32c(&buf[4..total]) == u32::from_le_bytes(*crc);
+    matches.then_some((changes, total))
+}
+
+/// Decode changes whose checksum already matched. Anything odd here was
+/// written that way, by a bug or a newer version, so it's never a torn write.
+fn decode(mut bytes: &[u8]) -> Result<Vec<Change>> {
+    let mut edit = Vec::new();
+    while let Some((&[tag, ref number @ ..], rest)) = bytes.split_first_chunk::<CHANGE_LEN>() {
+        let number = u64::from_le_bytes(*number);
+        edit.push(match tag {
+            TAG_ADD_TABLE => Change::AddTable(number),
+            TAG_REMOVE_TABLE => Change::RemoveTable(number),
+            TAG_FLUSHED_LOG => Change::FlushedLog(number),
+            other => return Err(corrupt(format!("unknown change type {other}"))),
+        });
+        bytes = rest;
+    }
+    if !bytes.is_empty() {
+        return Err(corrupt("edit has trailing bytes"));
+    }
+    Ok(edit)
+}
+
+fn corrupt(msg: impl std::fmt::Display) -> Error {
+    Error::Corruption(format!("MANIFEST: {msg}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Change::*;
+    use super::*;
+
+    fn open(dir: &Path) -> Result<Manifest> {
+        Manifest::open(dir, std::iter::empty())
+    }
+
+    /// Three edits, the last one shaped like a compaction. Returns the file's
+    /// length after each, starting with the bare header.
+    fn write_edits(dir: &Path) -> Result<Vec<usize>> {
+        let mut manifest = open(dir)?;
+        let mut ends = vec![manifest.valid_len as usize];
+        for edit in [
+            &[AddTable(1), FlushedLog(1)][..],
+            &[AddTable(2), FlushedLog(2)],
+            &[AddTable(3), RemoveTable(1), RemoveTable(2)],
+        ] {
+            manifest.append(edit)?;
+            ends.push(manifest.valid_len as usize);
+        }
+        Ok(ends)
+    }
+
+    #[test]
+    fn edits_are_replayed_on_open() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        write_edits(dir.path())?;
+        let manifest = open(dir.path())?;
+        assert_eq!(manifest.tables(), &BTreeSet::from([3]));
+        assert_eq!(manifest.flushed_log(), Some(2));
+        assert_eq!(manifest.next_table_id(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn ids_are_not_reused_after_the_newest_table_is_removed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        write_edits(dir.path())?;
+        open(dir.path())?.append(&[RemoveTable(3)])?;
+        let manifest = open(dir.path())?;
+        assert!(manifest.tables().is_empty());
+        assert_eq!(manifest.next_table_id(), 4);
+        Ok(())
+    }
+
+    /// An edit is all or nothing: no cut may show table 3 added while tables 1
+    /// and 2 are still there.
+    #[test]
+    fn a_cut_at_any_byte_keeps_exactly_the_complete_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ends = write_edits(dir.path())?;
+        let path = dir.path().join(FILE_NAME);
+        let full = fs::read(&path)?;
+        let expected = [vec![], vec![1], vec![1, 2], vec![3]];
+
+        for cut in ends[0]..=full.len() {
+            fs::write(&path, &full[..cut])?;
+            let complete = ends.iter().filter(|&&end| end <= cut).count() - 1;
+
+            let mut manifest = open(dir.path())?;
+            let tables: Vec<u64> = manifest.tables().iter().copied().collect();
+            assert_eq!(tables, expected[complete], "cut at {cut}");
+
+            // New edits land after the last complete one, not after garbage.
+            manifest.settle()?;
+            let id = manifest.next_table_id();
+            manifest.append(&[AddTable(id)])?;
+            assert!(open(dir.path())?.tables().contains(&id), "cut at {cut}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn damage_before_the_last_edit_is_corruption() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ends = write_edits(dir.path())?;
+        let path = dir.path().join(FILE_NAME);
+        let full = fs::read(&path)?;
+        for at in 0..ends[2] {
+            let mut bytes = full.clone();
+            bytes[at] ^= 0xff;
+            fs::write(&path, &bytes)?;
+            let result = open(dir.path());
+            assert!(matches!(result, Err(Error::Corruption(_))), "byte {at}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn edits_that_contradict_the_state_are_refused_and_not_written() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        write_edits(dir.path())?;
+        let before = fs::read(dir.path().join(FILE_NAME))?;
+        let mut manifest = open(dir.path())?;
+        for edit in [AddTable(3), AddTable(2), RemoveTable(1), FlushedLog(2)] {
+            let result = manifest.append(&[edit]);
+            assert!(matches!(result, Err(Error::Corruption(_))), "{edit:?}");
+        }
+        assert_eq!(fs::read(dir.path().join(FILE_NAME))?, before);
+        Ok(())
+    }
+}

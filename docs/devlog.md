@@ -77,3 +77,17 @@ Short notes as I go: what I built, what broke, what I learned. These become the 
   - Injected errors test each flush step. They don't simulate power loss.
 - **Learned:**
 - **Next:** Task 4: manifest, compaction, bloom filters.
+
+### 2026-12-19
+- **Did:** Task 4.1. A `MANIFEST` file records which tables are live. Flush writes to it, open replays it, and tables it doesn't list are deleted. Written unattended; the decisions below are waiting for review in the PR.
+- **Decisions:**
+  - One edit is one checksummed record holding a list of changes (add table, remove table, log flushed), so a compaction's adds and removes will take effect together.
+  - The manifest stores the last flushed log explicitly. "Table `N` covers log `N`" stops being true once compaction makes tables that come from no log.
+  - Table IDs come from the manifest (highest ever added, plus one) and are never reused once recorded.
+  - Flush order: table, new log, manifest edit, delete old log. The edit is the moment the flush counts.
+  - Manifest edits are always fsynced, even with `SyncMode::OsDecides`, because files are deleted on the strength of them.
+  - A bad last edit is treated as torn and cut off. A bad edit with a valid one after it is corruption.
+  - A damaged last edit can look torn even though its flush finished. Then the next log to replay is missing, so open refuses instead of deleting the unlisted table.
+  - No `MANIFEST` means the database is older than this task, so every table is adopted once.
+- **Learned:**
+- **Next:** 4.2, compaction (L0 to L1). Decide how the manifest records a table's level, and whether a missing `MANIFEST` should become an error.
