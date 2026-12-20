@@ -14,8 +14,11 @@
 //!
 //! - All integers are little-endian. `length` counts the bytes of changes, and
 //!   `crc32c` covers the length and the changes, as in the WAL.
-//! - Tags: 1 adds a table, 2 removes a table, 3 says every log up to and
-//!   including `number` has been flushed into tables.
+//! - Tags: 1 adds a table to level 0, 2 removes a table, 3 says every log up to
+//!   and including `number` has been flushed into tables, 4 moves a table to
+//!   level 1, 5 says sequence numbers up to `number` have been used.
+//! - Tags 4 and 5 arrived with compaction. Files written before that stay
+//!   valid: all their tables are in level 0, which is where they belong.
 //! - The file is only ever appended to. Replaying it from the start gives the
 //!   current set.
 //!
@@ -44,24 +47,34 @@ const CHANGE_LEN: usize = 1 + 8; // tag + number
 const TAG_ADD_TABLE: u8 = 1;
 const TAG_REMOVE_TABLE: u8 = 2;
 const TAG_FLUSHED_LOG: u8 = 3;
+const TAG_TO_LEVEL_1: u8 = 4;
+const TAG_LAST_SEQ: u8 = 5;
 
 /// One change to the database's files. An edit is a list of these that takes
 /// effect all together or not at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Change {
+    /// A new table, in level 0.
     AddTable(u64),
-    /// Compaction (Task 4.2) is the first thing to write these. Replay
-    /// understands them already, so the file format won't have to change.
-    #[cfg_attr(not(test), allow(dead_code))]
     RemoveTable(u64),
     /// Every log with this number or lower is covered by tables.
     FlushedLog(u64),
+    /// Move a live table to level 1. Compaction writes this right after the
+    /// `AddTable`, in the same edit.
+    ToLevel1(u64),
+    /// Sequence numbers up to this one have been used. Tables store this too,
+    /// but a compaction where every key was deleted leaves no table behind.
+    LastSeq(u64),
 }
 
 /// What the edits add up to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct State {
+    /// Every live table, in both levels.
     tables: BTreeSet<u64>,
+    /// The ones that are in level 1.
+    level1: BTreeSet<u64>,
+    last_seq: u64,
     /// `None` until the first flush.
     flushed_log: Option<u64>,
     /// The highest table ID ever added, including tables since removed.
@@ -88,12 +101,24 @@ impl State {
                     if !self.tables.remove(&id) {
                         return Err(corrupt(format!("removed table {id}, which isn't live")));
                     }
+                    self.level1.remove(&id);
                 }
                 Change::FlushedLog(number) => {
                     if self.flushed_log.is_some_and(|old| number <= old) {
                         return Err(corrupt(format!("log {number} flushed twice")));
                     }
                     self.flushed_log = Some(number);
+                }
+                Change::ToLevel1(id) => {
+                    if !self.tables.contains(&id) || !self.level1.insert(id) {
+                        return Err(corrupt(format!("table {id} can't move to level 1")));
+                    }
+                }
+                Change::LastSeq(seq) => {
+                    if seq < self.last_seq {
+                        return Err(corrupt(format!("sequence number went back to {seq}")));
+                    }
+                    self.last_seq = seq;
                 }
             }
         }
@@ -123,7 +148,9 @@ impl Manifest {
     pub(crate) fn open(dir: &Path, existing_tables: impl Iterator<Item = u64>) -> Result<Self> {
         let path = dir.join(FILE_NAME);
         if !path.exists() {
-            create(dir, existing_tables)?;
+            let ids: Vec<u64> = existing_tables.collect();
+            check_never_compacted(&ids)?;
+            create(dir, ids.into_iter())?;
         }
 
         let mut file = OpenOptions::new().read(true).append(true).open(&path)?;
@@ -178,6 +205,17 @@ impl Manifest {
         &self.state.tables
     }
 
+    /// The live tables that are in level 1. The rest are in level 0.
+    pub(crate) fn level1(&self) -> &BTreeSet<u64> {
+        &self.state.level1
+    }
+
+    /// The newest sequence number recorded by a compaction. Tables and logs may
+    /// hold newer ones.
+    pub(crate) fn last_seq(&self) -> u64 {
+        self.state.last_seq
+    }
+
     /// Logs with this number or lower are redundant.
     pub(crate) fn flushed_log(&self) -> Option<u64> {
         self.state.flushed_log
@@ -188,6 +226,27 @@ impl Manifest {
     pub(crate) fn next_table_id(&self) -> u64 {
         self.state.last_table_id + 1
     }
+}
+
+/// Tell a database from before the manifest from one whose manifest was lost.
+///
+/// Only the first kind can be adopted. Once a compaction has run, "table N
+/// covers log N" is no longer true, so adopting its tables could delete a log
+/// that is still needed.
+///
+/// Flushing alone numbers tables 1, 2, 3... without gaps (from 0 if the first
+/// one came from `wal.log`). The first compaction removes the lowest-numbered
+/// table, and IDs are never reused, so from then on the numbering can't start
+/// at 0 or 1 again.
+fn check_never_compacted(ids: &[u64]) -> Result<()> {
+    let starts_low = ids.first().is_none_or(|&first| first <= 1);
+    let no_gaps = ids.windows(2).all(|pair| pair[1] == pair[0] + 1);
+    if starts_low && no_gaps {
+        return Ok(());
+    }
+    Err(corrupt(
+        "the file is missing, and the tables can't be trusted without it",
+    ))
 }
 
 /// Write a new manifest listing `tables`.
@@ -258,6 +317,8 @@ fn encode(edit: &[Change]) -> Vec<u8> {
             Change::AddTable(id) => (TAG_ADD_TABLE, id),
             Change::RemoveTable(id) => (TAG_REMOVE_TABLE, id),
             Change::FlushedLog(number) => (TAG_FLUSHED_LOG, number),
+            Change::ToLevel1(id) => (TAG_TO_LEVEL_1, id),
+            Change::LastSeq(seq) => (TAG_LAST_SEQ, seq),
         };
         covered.push(tag);
         covered.extend_from_slice(&number.to_le_bytes());
@@ -288,6 +349,8 @@ fn decode(mut bytes: &[u8]) -> Result<Vec<Change>> {
             TAG_ADD_TABLE => Change::AddTable(number),
             TAG_REMOVE_TABLE => Change::RemoveTable(number),
             TAG_FLUSHED_LOG => Change::FlushedLog(number),
+            TAG_TO_LEVEL_1 => Change::ToLevel1(number),
+            TAG_LAST_SEQ => Change::LastSeq(number),
             other => return Err(corrupt(format!("unknown change type {other}"))),
         });
         bytes = rest;
@@ -319,7 +382,13 @@ mod tests {
         for edit in [
             &[AddTable(1), FlushedLog(1)][..],
             &[AddTable(2), FlushedLog(2)],
-            &[AddTable(3), RemoveTable(1), RemoveTable(2)],
+            &[
+                AddTable(3),
+                ToLevel1(3),
+                RemoveTable(1),
+                RemoveTable(2),
+                LastSeq(20),
+            ],
         ] {
             manifest.append(edit)?;
             ends.push(manifest.valid_len as usize);
@@ -333,6 +402,8 @@ mod tests {
         write_edits(dir.path())?;
         let manifest = open(dir.path())?;
         assert_eq!(manifest.tables(), &BTreeSet::from([3]));
+        assert_eq!(manifest.level1(), &BTreeSet::from([3]));
+        assert_eq!(manifest.last_seq(), 20);
         assert_eq!(manifest.flushed_log(), Some(2));
         assert_eq!(manifest.next_table_id(), 4);
         Ok(())
@@ -345,6 +416,7 @@ mod tests {
         open(dir.path())?.append(&[RemoveTable(3)])?;
         let manifest = open(dir.path())?;
         assert!(manifest.tables().is_empty());
+        assert!(manifest.level1().is_empty());
         assert_eq!(manifest.next_table_id(), 4);
         Ok(())
     }
@@ -398,7 +470,15 @@ mod tests {
         write_edits(dir.path())?;
         let before = fs::read(dir.path().join(FILE_NAME))?;
         let mut manifest = open(dir.path())?;
-        for edit in [AddTable(3), AddTable(2), RemoveTable(1), FlushedLog(2)] {
+        for edit in [
+            AddTable(3),
+            AddTable(2),
+            RemoveTable(1),
+            FlushedLog(2),
+            ToLevel1(1), // not live
+            ToLevel1(3), // already there
+            LastSeq(19),
+        ] {
             let result = manifest.append(&[edit]);
             assert!(matches!(result, Err(Error::Corruption(_))), "{edit:?}");
         }

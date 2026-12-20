@@ -48,11 +48,17 @@ After about 4 MB of writes (`Options::memtable_limit`), the memtable is written 
 
 ### The manifest
 
-`MANIFEST` is an append-only log of edits: "added table 5", "removed tables 1 and 2", "logs up to 7 are flushed". Replaying it on open gives the set of live tables. Each edit has one checksum, so it applies completely or not at all; that is what will let compaction swap several tables at once.
+`MANIFEST` is an append-only log of edits: "added table 5", "removed tables 1 and 2", "logs up to 7 are flushed". Replaying it on open gives the set of live tables. Each edit has one checksum, so it applies completely or not at all; that is what lets compaction swap several tables at once.
 
-Files are created before the edit that mentions them and deleted after the edit that makes them unnecessary. So a crash can only leave extra files, and open deletes any table the manifest doesn't list. If a listed table is missing, or the manifest seems to have lost an edit whose log is already gone, the database refuses to open.
+Files are created before the edit that mentions them and deleted after the edit that makes them unnecessary. So a crash can only leave extra files, and open deletes any table the manifest doesn't list. If a listed table is missing, or the manifest seems to have lost an edit whose log is already gone, the database refuses to open. It also refuses if the whole `MANIFEST` is missing from a database that has been compacted.
 
-`get` checks the memtable and then tables from newest to oldest. `scan` merges all of them and returns an iterator. There is no compaction yet, so reads slow down as tables pile up, and every table holds a file open.
+### Compaction
+
+Flushed tables land in level 0, where their key ranges overlap. When there are four of them, they are merged with the level 1 tables they overlap, and the result goes to level 1. Only the newest version of each key is kept, and tombstones are dropped. Level 1 tables never overlap, so at most one of them can hold a given key.
+
+`get` checks the memtable, then level 0 from newest to oldest, then one table in level 1. `scan` merges all of them and returns an iterator.
+
+Compaction runs inside the write that triggers it, so that write is slow. Every table still holds a file open.
 
 **How this is tested:** `tests/m2_crash.rs` starts a separate process that writes as fast as it can, kills it with SIGKILL at a different moment each round, reopens the database and checks that every write the process reported as done is present with the right value. `tests/m2_recovery.rs` cuts the log at every possible byte, garbles the last record, pads it with zeros and corrupts the middle, and checks each case. The crash test covers process crashes, not power loss; testing power loss needs a VM or a fault-injecting filesystem.
 
@@ -130,7 +136,8 @@ Each milestone ends with passing tests and a tagged commit.
 
 ### M4 — Compaction + bloom filters + benchmarks (week 4) ← **current**
 - ✓ MANIFEST file tracking live SSTables, replayed on open; leftovers from a crash are deleted (see `crates/storage/src/manifest.rs`)
-- Merge SSTables, dropping overwritten keys and old tombstones
+- ✓ Merge SSTables, dropping overwritten keys and old tombstones (see `crates/storage/src/db/compaction.rs`)
+- Run compaction on a background thread, so writes don't wait for it
 - Bloom filter per SSTable to skip files on reads
 - `criterion` benchmarks: write throughput, read latency (p50/p99), bloom filter effectiveness
 

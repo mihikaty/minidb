@@ -119,6 +119,18 @@ impl Reader {
         }
     }
 
+    /// The smallest key, or `None` if the table is empty. The index only holds
+    /// last keys, so this reads the first block.
+    pub(crate) fn first_key(&self) -> Result<Option<Vec<u8>>> {
+        let first = self.range(&[], None).next().transpose()?;
+        Ok(first.map(|(key, _)| key))
+    }
+
+    /// The largest key, or `None` if the table is empty. No read needed.
+    pub(crate) fn last_key(&self) -> Option<&[u8]> {
+        self.index.last().map(|block| block.last_key.as_slice())
+    }
+
     /// The newest WAL sequence number stored in this table.
     pub(crate) fn max_seq(&self) -> u64 {
         self.max_seq
