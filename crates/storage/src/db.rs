@@ -5,12 +5,15 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::files::{self, log_path, table_path, Listing};
+use crate::levels::{Levels, Table};
 use crate::manifest::{Change, Manifest};
 use crate::merge::{Scan, Source};
 use crate::sst;
 use crate::value::Value;
 use crate::wal::record::{Op, Record, MAX_KEY_LEN, MAX_VALUE_LEN};
 use crate::wal::{Recovery, SyncMode, Wal};
+
+mod compaction;
 
 /// Name of the lock file inside the database directory.
 const LOCK_FILE_NAME: &str = "LOCK";
@@ -35,9 +38,10 @@ impl Default for Options {
     }
 }
 
-/// The points between the steps of a flush, where tests inject a crash.
+/// The points between the steps of a flush or compaction, where tests inject a
+/// crash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FlushStep {
+enum Step {
     /// The table is written but still has its `.tmp` name.
     TableWritten,
     /// The table is durable; the old log is still the current one.
@@ -46,6 +50,17 @@ enum FlushStep {
     NewLogCreated,
     /// The manifest lists the table; the old log hasn't been deleted.
     ManifestUpdated,
+    /// Compaction: a merged table is written but still has its `.tmp` name.
+    OutputUnfinished,
+    /// Compaction: one merged table is durable; more may follow.
+    OutputRenamed,
+    /// Compaction: every merged table is durable; the manifest doesn't know.
+    OutputsWritten,
+    /// Compaction: the manifest has switched to the merged tables; the old
+    /// files are all still there.
+    SwapRecorded,
+    /// Compaction: only some of the old files have been deleted.
+    InputDeleted,
 }
 
 /// The database handle.
@@ -56,7 +71,8 @@ enum FlushStep {
 ///
 /// Every write goes to the write-ahead log first, then to the in-memory
 /// sorted map (the memtable). A full memtable is flushed to an SSTable and a
-/// new log is started. Reads check the memtable, then tables newest first.
+/// new log is started. When enough tables have been flushed, they are merged
+/// (compaction). Reads check the memtable, then tables newest first.
 #[derive(Debug)]
 pub struct Db {
     dir: PathBuf,
@@ -66,8 +82,8 @@ pub struct Db {
     memtable: BTreeMap<Vec<u8>, Value>,
     /// Key and value bytes written since the last flush.
     memtable_bytes: usize,
-    /// Flushed tables, oldest first.
-    tables: Vec<sst::Reader>,
+    /// The tables on disk.
+    levels: Levels,
     /// The record on disk of which tables are live.
     manifest: Manifest,
     wal: Wal,
@@ -76,12 +92,13 @@ pub struct Db {
     /// tables and log, so numbers keep increasing across restarts.
     next_seq: u64,
     recovery: Recovery,
-    /// Set if a flush fails partway. The current log may already be covered
-    /// by a table, so anything appended to it would be thrown away on the
-    /// next open.
-    flush_failed: bool,
+    /// Set if a flush or compaction fails partway. After a flush, the current
+    /// log may already be covered by a table, so anything appended to it would
+    /// be thrown away on the next open. After a compaction, the manifest may or
+    /// may not have switched tables. Reopening settles both.
+    upkeep_failed: bool,
     #[cfg(test)]
-    crash_at: Option<FlushStep>,
+    crash_at: Option<Step>,
     /// Held for as long as the `Db` exists. The OS releases the lock when
     /// the file is closed, including when the process crashes, so a stale
     /// lock can never block a restart.
@@ -107,15 +124,16 @@ impl Db {
         // Check the tables before deleting anything, so if one is missing or
         // damaged, every file is still there to repair from.
         let mut tables = Vec::new();
-        let mut last_seq = 0;
+        let mut last_seq = manifest.last_seq();
         for &id in manifest.tables() {
             let path = found.tables.get(&id).ok_or_else(|| {
                 Error::Corruption(format!("the manifest lists table {id}, but it is missing"))
             })?;
-            let table = sst::Reader::open(path)?;
-            last_seq = last_seq.max(table.max_seq());
-            tables.push(table);
+            let reader = sst::Reader::open(path)?;
+            last_seq = last_seq.max(reader.max_seq());
+            tables.push(Table { id, reader });
         }
+        let levels = Levels::new(tables, manifest.level1());
         check_unlisted_tables(&found, &manifest)?;
 
         manifest.settle()?;
@@ -152,13 +170,13 @@ impl Db {
             options,
             memtable,
             memtable_bytes,
-            tables,
+            levels,
             manifest,
             wal,
             log_number,
             next_seq: last_seq + 1,
             recovery,
-            flush_failed: false,
+            upkeep_failed: false,
             #[cfg(test)]
             crash_at: None,
             _lock: lock,
@@ -197,12 +215,7 @@ impl Db {
         if let Some(value) = self.memtable.get(key) {
             return Ok(value.clone());
         }
-        for table in self.tables.iter().rev() {
-            if let Some(value) = table.get(key)? {
-                return Ok(value); // a tombstone stops the search too
-            }
-        }
-        Ok(None)
+        Ok(self.levels.get(key)?.flatten())
     }
 
     /// Remove `key`. Deleting a key that doesn't exist is not an error.
@@ -257,9 +270,7 @@ impl Db {
                 .range::<[u8], _>(bounds)
                 .map(|(k, v)| Ok((k.clone(), v.clone()))),
         )];
-        for table in self.tables.iter().rev() {
-            sources.push(Box::new(table.range(start, end)));
-        }
+        sources.extend(self.levels.sources(start, end));
         Scan::new(sources)
     }
 
@@ -268,15 +279,15 @@ impl Db {
     /// If the log append fails, the memtable is untouched and the sequence
     /// number isn't used up, so memory never holds a write the log lacks.
     ///
-    /// A due flush happens before the new write is logged. That way, if the
-    /// flush fails, the error truthfully means "this write didn't happen".
+    /// A due flush (and any compaction it triggers) happens before the new write
+    /// is logged. That way, if it fails, the error truthfully means "this write didn't happen".
     fn write(&mut self, op: Op) -> Result<()> {
-        if self.flush_failed || self.wal.is_poisoned() {
+        if self.upkeep_failed || self.wal.is_poisoned() {
             return Err(Error::Poisoned);
         }
         if self.memtable_bytes >= self.options.memtable_limit && !self.memtable.is_empty() {
-            if let Err(e) = self.flush() {
-                self.flush_failed = true;
+            if let Err(e) = self.flush_and_compact() {
+                self.upkeep_failed = true;
                 return Err(e);
             }
         }
@@ -288,6 +299,16 @@ impl Db {
         self.wal.append(&record)?;
         self.next_seq += 1;
         self.memtable_bytes += apply(&mut self.memtable, record.op);
+        Ok(())
+    }
+
+    /// Both run inside the write that triggers them, so that write is slow.
+    /// Task 4.3 moves compaction to its own thread.
+    fn flush_and_compact(&mut self) -> Result<()> {
+        self.flush()?;
+        if self.levels.l0.len() >= compaction::L0_LIMIT {
+            self.compact()?;
+        }
         Ok(())
     }
 
@@ -305,24 +326,24 @@ impl Db {
         for (key, value) in &self.memtable {
             writer.add(key, value.as_deref())?;
         }
-        self.crash_point(FlushStep::TableWritten)?;
+        self.crash_point(Step::TableWritten)?;
 
         // 2. fsync it and give it its real name.
         writer.finish(self.next_seq - 1)?;
-        self.crash_point(FlushStep::TableRenamed)?;
-        let table = sst::Reader::open(&path)?;
+        self.crash_point(Step::TableRenamed)?;
+        let reader = sst::Reader::open(&path)?;
 
         // 3. Start the next log. Doing this before step 4 means the log after
         //    the last flushed one always exists (`check_unlisted_tables`
         //    relies on that).
         let next = self.log_number + 1;
         let (wal, _, _) = Wal::open(&log_path(&self.dir, next), self.options.sync, |_| {})?;
-        self.crash_point(FlushStep::NewLogCreated)?;
+        self.crash_point(Step::NewLogCreated)?;
 
         // 4. Record the table and the log it replaces, in one edit.
         self.manifest
             .append(&[Change::AddTable(id), Change::FlushedLog(self.log_number)])?;
-        self.crash_point(FlushStep::ManifestUpdated)?;
+        self.crash_point(Step::ManifestUpdated)?;
 
         // 5. Delete the logs the table has replaced.
         for (number, path) in files::list(&self.dir)?.logs {
@@ -333,14 +354,14 @@ impl Db {
 
         self.wal = wal;
         self.log_number = next;
-        self.tables.push(table);
+        self.levels.l0.push(Table { id, reader });
         self.memtable.clear();
         self.memtable_bytes = 0;
         Ok(())
     }
 
     /// Does nothing outside tests.
-    fn crash_point(&self, step: FlushStep) -> Result<()> {
+    fn crash_point(&self, step: Step) -> Result<()> {
         #[cfg(test)]
         if self.crash_at == Some(step) {
             return Err(Error::Io(std::io::Error::other("injected crash")));
@@ -434,23 +455,25 @@ fn lock_dir(dir: &Path) -> Result<File> {
 mod tests {
     use super::*;
 
-    fn small(limit: usize) -> Options {
+    pub(super) fn small(limit: usize) -> Options {
         Options {
             memtable_limit: limit,
             ..Options::default()
         }
     }
 
-    fn pairs(db: &Db) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+    pub(super) fn pairs(db: &Db) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
         db.scan(b"", &[0xff])?.collect()
     }
 
     /// The directory holds the manifest's tables, the current log, and no
     /// leftovers.
-    fn assert_only_live_files(db: &Db) -> Result<()> {
+    pub(super) fn assert_only_live_files(db: &Db) -> Result<()> {
         let found = files::list(&db.dir)?;
         assert!(found.unfinished.is_empty());
         assert!(found.tables.keys().eq(db.manifest.tables()));
+        let open = db.levels.l0.iter().chain(&db.levels.l1).map(|t| t.id);
+        assert_eq!(&open.collect::<BTreeSet<_>>(), db.manifest.tables());
         assert!(found
             .logs
             .keys()
@@ -484,14 +507,15 @@ mod tests {
     #[test]
     fn deletes_and_overwrites_survive_flush() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        // A limit of 1 flushes the previous write before every new one.
-        let mut db = Db::open_with(dir.path(), small(1))?;
+        // A limit of 8 flushes after every two writes. Two tables is too few to
+        // trigger a compaction, so the old versions are still on disk.
+        let mut db = Db::open_with(dir.path(), small(8))?;
         db.put(b"gone", b"old")?;
         db.put(b"kept", b"old")?;
         db.delete(b"gone")?;
         db.put(b"kept", b"new")?;
         db.put(b"last", b"x")?;
-        assert_eq!(db.tables.len(), 4);
+        assert_eq!(db.levels.l0.len(), 2);
         drop(db);
 
         let db = Db::open(dir.path())?;
@@ -513,11 +537,11 @@ mod tests {
         for i in 0..40 {
             db.put(format!("k{i:02}").as_bytes(), &value)?;
         }
-        assert!(db.tables.is_empty(), "flushed below 4 MB");
+        assert!(db.levels.l0.is_empty(), "flushed below 4 MB");
         for i in 40..50 {
             db.put(format!("k{i:02}").as_bytes(), &value)?;
         }
-        assert_eq!(db.tables.len(), 1);
+        assert_eq!(db.levels.l0.len(), 1);
         assert_eq!(db.len()?, 50);
         let found = files::list(dir.path())?;
         assert_eq!(found.tables.keys().collect::<Vec<_>>(), [&1]);
@@ -528,10 +552,10 @@ mod tests {
     #[test]
     fn a_crash_at_any_flush_step_loses_nothing() -> Result<()> {
         for step in [
-            FlushStep::TableWritten,
-            FlushStep::TableRenamed,
-            FlushStep::NewLogCreated,
-            FlushStep::ManifestUpdated,
+            Step::TableWritten,
+            Step::TableRenamed,
+            Step::NewLogCreated,
+            Step::ManifestUpdated,
         ] {
             let dir = tempfile::tempdir()?;
             let mut db = Db::open_with(dir.path(), small(64))?;
@@ -543,7 +567,7 @@ mod tests {
                 db.put(&key, b"0123456789")?;
                 model.insert(key, b"0123456789".to_vec());
             }
-            assert!(!db.tables.is_empty());
+            assert!(!db.levels.l0.is_empty());
             db.delete(b"key0")?;
             model.remove(&b"key0"[..]);
 
@@ -617,7 +641,7 @@ mod tests {
         db.put(b"a", b"1")?;
         db.put(b"b", b"2")?; // flushes a
         let before = fs::read(&manifest)?.len();
-        db.crash_at = Some(FlushStep::ManifestUpdated);
+        db.crash_at = Some(Step::ManifestUpdated);
         assert!(db.put(b"c", b"3").is_err()); // flushes b, then "crashes"
         let model = pairs(&db)?;
         assert_eq!(model.len(), 2);

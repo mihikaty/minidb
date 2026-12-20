@@ -91,3 +91,16 @@ Short notes as I go: what I built, what broke, what I learned. These become the 
   - No `MANIFEST` means the database is older than this task, so every table is adopted once.
 - **Learned:**
 - **Next:** 4.2, compaction (L0 to L1). Decide how the manifest records a table's level, and whether a missing `MANIFEST` should become an error.
+
+### 2026-12-20
+- **Did:** Task 4.2. Compaction: when level 0 reaches 4 tables, they are merged with the level 1 tables they overlap. Written unattended; the decisions below are waiting for review in the PR.
+- **Decisions:**
+  - Every compaction takes all of level 0. Leaving an older table behind would put its old values above newer ones that moved to level 1.
+  - All tombstones are dropped, because everything older than them is part of the same merge. This is only true with two levels.
+  - Level 1 tables are split at `memtable_limit`, so a compaction rewrites only the part of level 1 it overlaps.
+  - The manifest gets two new change types, "move table to level 1" and "last sequence number". Older manifests stay valid, with every table in level 0.
+  - The sequence number is in the manifest because deleting every key leaves no table to store it in.
+  - A missing `MANIFEST` is now an error once a compaction has run. Table numbers no longer match log numbers then, so adopting the tables could delete a log that's still needed.
+  - Compaction runs inside the write that triggers it, and a failure refuses further writes until reopen, the same as a flush.
+- **Learned:**
+- **Next:** 4.3, compaction on a background thread.
