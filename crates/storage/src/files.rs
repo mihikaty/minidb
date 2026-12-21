@@ -5,6 +5,8 @@
 //!   and log numbers are separate: table 7 needn't come from log 7.
 //! - `MANIFEST` lists the live tables and says which logs they cover.
 //! - `000007.sst.tmp` is a table that was never finished.
+//! - `merge-000000.sst.tmp` is a table a compaction is writing. It gets a number
+//!   once the compaction is done.
 //! - `wal.log` is the single log used before flushing existed. It counts as
 //!   log 0, so databases written by that version still open.
 
@@ -25,6 +27,12 @@ pub(crate) fn log_path(dir: &Path, number: u64) -> PathBuf {
 
 pub(crate) fn table_path(dir: &Path, number: u64) -> PathBuf {
     dir.join(format!("{number:06}.sst"))
+}
+
+/// Where compaction writes its `n`th table. `sst::Writer` adds the `.tmp`, and a
+/// file never has this name without it.
+pub(crate) fn merge_path(dir: &Path, n: usize) -> PathBuf {
+    dir.join(format!("merge-{n:06}.sst"))
 }
 
 /// The logs and tables in a directory, each ordered by number (oldest first).

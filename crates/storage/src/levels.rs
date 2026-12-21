@@ -11,6 +11,7 @@
 //! always asked first.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use crate::error::Result;
 use crate::merge::Source;
@@ -18,13 +19,16 @@ use crate::sst;
 use crate::value::Value;
 
 /// An open table and the ID the manifest knows it by.
-#[derive(Debug)]
+///
+/// The reader is shared, so copying a `Table` doesn't open the file again. The
+/// file is closed when the last copy is gone.
+#[derive(Debug, Clone)]
 pub(crate) struct Table {
     pub id: u64,
-    pub reader: sst::Reader,
+    pub reader: Arc<sst::Reader>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Levels {
     /// Oldest first, which is also ID order.
     pub l0: Vec<Table>,
@@ -60,8 +64,8 @@ impl Levels {
     }
 
     /// Sorted sources for a merge over `start <= key < end`, newest first.
-    pub(crate) fn sources(&self, start: &[u8], end: Option<&[u8]>) -> Vec<Source<'_>> {
-        let mut sources: Vec<Source<'_>> = Vec::new();
+    pub(crate) fn sources(&self, start: &[u8], end: Option<&[u8]>) -> Vec<Source<'static>> {
+        let mut sources: Vec<Source<'static>> = Vec::new();
         for table in self.l0.iter().rev() {
             sources.push(Box::new(table.reader.range(start, end)));
         }
@@ -81,12 +85,13 @@ impl Levels {
 ///
 /// Giving the merge one source instead of one per table keeps its heap small,
 /// and only the table being read has a block in memory.
-pub(crate) fn chain<'a>(tables: &'a [Table], start: &[u8], end: Option<&[u8]>) -> Source<'a> {
+pub(crate) fn chain(tables: &[Table], start: &[u8], end: Option<&[u8]>) -> Source<'static> {
+    let tables = tables.to_vec();
     let start = start.to_vec();
     let end = end.map(<[u8]>::to_vec);
     Box::new(
         tables
-            .iter()
+            .into_iter()
             .flat_map(move |table| table.reader.range(&start, end.as_deref())),
     )
 }

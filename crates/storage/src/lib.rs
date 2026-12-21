@@ -5,7 +5,7 @@
 //! Task 3: the memtable is flushed to SSTables, sorted immutable tables on
 //! disk, and reads merge the two.
 //! Task 4: a manifest records which tables are live, and compaction merges
-//! them so that old versions don't pile up.
+//! them on a background thread so that old versions don't pile up.
 
 mod db;
 mod error;

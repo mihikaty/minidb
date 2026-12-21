@@ -58,6 +58,7 @@ fn disk_usage_drops_after_overwriting() -> Result<()> {
 
     // The next write flushes a fourth table, which triggers a compaction.
     db.put(&key(0), &[4; VALUE_LEN])?;
+    db.wait_for_compaction()?;
     let after: u64 = table_sizes(dir.path())?.iter().sum();
     assert!(after < live * 3 / 2, "{after} bytes for {live} live");
     Ok(())
@@ -69,6 +70,7 @@ fn disk_usage_stays_bounded_however_much_is_overwritten() -> Result<()> {
     let mut db = open(dir.path())?;
     for round in 0..60 {
         write_round(&mut db, round)?;
+        db.wait_for_compaction()?;
         let sizes = table_sizes(dir.path())?;
         // At most three tables in level 0, and one copy of the data in level 1.
         assert!(sizes.len() <= 5, "{} tables", sizes.len());
@@ -94,6 +96,7 @@ fn a_lost_manifest_refuses_to_open_once_compacted() -> Result<()> {
         write_round(&mut db, round)?;
     }
     db.put(&key(0), b"only in the log")?;
+    db.wait_for_compaction()?;
     drop(db);
 
     let manifest = dir.path().join("MANIFEST");

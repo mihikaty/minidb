@@ -66,7 +66,8 @@ impl<'a> Merge<'a> {
 /// Iterator returned by [`Db::scan`](crate::Db::scan).
 ///
 /// It borrows the database, so the compiler rejects writes while a scan is
-/// still in use.
+/// still in use. A compaction can finish during a scan, but the scan keeps
+/// reading the tables it started with, which hold the same data.
 pub struct Scan<'a> {
     merge: Merge<'a>,
 }
