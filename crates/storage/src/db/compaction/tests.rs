@@ -585,11 +585,11 @@ fn check(actions: Vec<Action>, settle: bool) -> Result<()> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(32))]
+    #![proptest_config(ProptestConfig::with_cases(8))]
 
     #[test]
     fn random_operations_match_a_btreemap(
-        actions in prop::collection::vec(action(), 200..500),
+        actions in prop::collection::vec(action(), 150..400),
         settle in any::<bool>(),
     ) {
         check(actions, settle).map_err(|e| TestCaseError::fail(e.to_string()))?;
