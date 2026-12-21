@@ -125,5 +125,6 @@ Short notes as I go: what I built, what broke, what I learned. These become the 
 - **Decisions:**
   - The manifest tracks the highest table ID as an `Option`, so 0 is a valid first ID.
   - The list of tables is checked before a new manifest is written, so a bad list can't leave a broken file behind.
+- Also shortened the random compaction test (32 cases of 200–500 actions became 8 cases of 150–400). It took about 110 s alone and now takes about 14 s, and it still compacts in every run (it asserts that).
 - **Learned:** The 4.1 migration test only used table numbers from 1 up. Edge values (0, empty, maximum) need their own cases.
 - **Next:** 4.4, a bloom filter per table.
