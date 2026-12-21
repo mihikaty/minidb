@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use super::*;
 use crate::error::Result;
@@ -107,9 +108,12 @@ impl Reader {
     /// Entries with `start <= key < end` in key order, tombstones included.
     /// `None` means no upper bound. Blocks are read as the iterator advances,
     /// so a scan holds only one block per table in memory.
-    pub(crate) fn range(&self, start: &[u8], end: Option<&[u8]>) -> Range<'_> {
+    ///
+    /// The iterator has its own reference to the table, so it keeps working if a
+    /// compaction replaces the table halfway through.
+    pub(crate) fn range(self: &Arc<Self>, start: &[u8], end: Option<&[u8]>) -> Range {
         Range {
-            table: self,
+            table: Arc::clone(self),
             next_block: self
                 .index
                 .partition_point(|b| b.last_key.as_slice() < start),
@@ -121,7 +125,7 @@ impl Reader {
 
     /// The smallest key, or `None` if the table is empty. The index only holds
     /// last keys, so this reads the first block.
-    pub(crate) fn first_key(&self) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn first_key(self: &Arc<Self>) -> Result<Option<Vec<u8>>> {
         let first = self.range(&[], None).next().transpose()?;
         Ok(first.map(|(key, _)| key))
     }
@@ -150,15 +154,15 @@ impl Reader {
 }
 
 /// Iterator over part of one table. See [`Reader::range`].
-pub(crate) struct Range<'a> {
-    table: &'a Reader,
+pub(crate) struct Range {
+    table: Arc<Reader>,
     next_block: usize,
     buffered: VecDeque<(Vec<u8>, Value)>,
     start: Vec<u8>,
     end: Option<Vec<u8>>,
 }
 
-impl Range<'_> {
+impl Range {
     fn load_block(&mut self, i: usize) -> Result<()> {
         let handle = &self.table.index[i];
         self.table.block_reads.fetch_add(1, Ordering::Relaxed);
@@ -175,7 +179,7 @@ impl Range<'_> {
     }
 }
 
-impl Iterator for Range<'_> {
+impl Iterator for Range {
     type Item = Result<(Vec<u8>, Value)>;
 
     fn next(&mut self) -> Option<Self::Item> {

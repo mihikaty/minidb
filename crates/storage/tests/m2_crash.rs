@@ -60,10 +60,11 @@ fn crash_child_writer() {
         _ => SyncMode::OsDecides,
     };
 
-    // A small limit, so kills also land around and during flushes.
+    // A small limit, so kills also land around and during flushes and
+    // compactions.
     let options = Options {
         sync,
-        memtable_limit: 128 * 1024,
+        memtable_limit: 8 * 1024,
     };
     let mut db = Db::open_with(&dir, options).unwrap();
     let mut out = std::io::stdout().lock();

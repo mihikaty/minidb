@@ -104,3 +104,18 @@ Short notes as I go: what I built, what broke, what I learned. These become the 
   - Compaction runs inside the write that triggers it, and a failure refuses further writes until reopen, the same as a flush.
 - **Learned:**
 - **Next:** 4.3, compaction on a background thread.
+
+### 2026-12-21
+- **Did:** Task 4.3. Compaction runs on its own thread, and reads use a snapshot of the tables. Written unattended; the decisions below are waiting for review in the PR.
+- **Decisions:**
+  - The set of tables is an `Arc<Levels>` that is replaced, never changed in place. A read copies the `Arc` and needs no lock after that.
+  - Two locks: one for the manifest, held during a flush or a swap, and one for what's in memory, held only for a moment. Reads take only the second, so they never wait for the disk.
+  - Writes still take `&mut self`. Sharing a `Db` between threads means putting it in an `RwLock`.
+  - Merged tables keep temporary names until the swap, and get their numbers then. A flush can finish during a merge, and the manifest needs numbers to go up.
+  - Tables flushed during a merge stay in level 0. They are newer than everything in the merge, so dropping tombstones is still safe.
+  - A flush waits when level 0 has 8 tables. Otherwise fast writers could pile up tables without limit.
+  - A failed compaction stops writes, as before. The next write gets the reason, then `Poisoned`. A panic in the thread counts as a failure.
+  - Closing abandons a running merge at its next output table. Opening starts a due compaction without waiting for a write.
+- **Measured:** With a pause of 20 ms after every 1000 writes, the slowest write went from about 160 ms to 9–28 ms. Writing flat out, it went from 156–231 ms to 101–139 ms, because writes then wait for compaction to catch up.
+- **Learned:**
+- **Next:** 4.4, a bloom filter per table.

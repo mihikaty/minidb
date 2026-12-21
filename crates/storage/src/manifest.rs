@@ -134,6 +134,8 @@ pub(crate) struct Manifest {
     state: State,
     /// Length of the complete edits. Anything after it is a torn write.
     valid_len: u64,
+    /// Set once an append fails. See [`Manifest::append`].
+    broken: bool,
 }
 
 impl Manifest {
@@ -163,6 +165,7 @@ impl Manifest {
             file,
             state,
             valid_len: valid_len as u64,
+            broken: false,
         })
     }
 
@@ -184,16 +187,24 @@ impl Manifest {
     /// the database's `SyncMode`: the caller is about to delete files because
     /// of it, so "probably saved" isn't good enough.
     ///
-    /// After an error the edit may or may not be in the file. The caller must
-    /// stop writing until the database is reopened and the file is read again.
+    /// After a failed write the edit may be in the file, partly or completely.
+    /// Another edit after it could turn a torn write into corruption, so every
+    /// later append is refused until the database is reopened. That's checked
+    /// here because a flush and a compaction don't see each other's errors in
+    /// time.
     pub(crate) fn append(&mut self, edit: &[Change]) -> Result<()> {
+        if self.broken {
+            return Err(Error::Poisoned);
+        }
         // Work out the new state first, so an invalid edit is never written.
         let mut state = self.state.clone();
         state.apply(edit)?;
 
         let bytes = encode(edit);
+        self.broken = true; // until we know better
         self.file.write_all(&bytes)?;
         self.file.sync_data()?;
+        self.broken = false;
 
         self.valid_len += bytes.len() as u64;
         self.state = state;
@@ -483,6 +494,29 @@ mod tests {
             assert!(matches!(result, Err(Error::Corruption(_))), "{edit:?}");
         }
         assert_eq!(fs::read(dir.path().join(FILE_NAME))?, before);
+        Ok(())
+    }
+
+    /// A flush can still be running when a compaction's append fails, or the
+    /// other way round. Its edit must not land after a possibly torn one.
+    #[test]
+    fn nothing_is_appended_after_a_failed_append() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        write_edits(dir.path())?;
+        let path = dir.path().join(FILE_NAME);
+        let before = fs::read(&path)?;
+        let mut manifest = open(dir.path())?;
+
+        // Writing to a file opened for reading fails.
+        let writable = std::mem::replace(&mut manifest.file, File::open(&path)?);
+        assert!(matches!(manifest.append(&[AddTable(4)]), Err(Error::Io(_))));
+        manifest.file = writable;
+        assert!(matches!(
+            manifest.append(&[AddTable(4)]),
+            Err(Error::Poisoned)
+        ));
+        assert_eq!(fs::read(&path)?, before);
+        assert_eq!(manifest.tables(), &BTreeSet::from([3]));
         Ok(())
     }
 }

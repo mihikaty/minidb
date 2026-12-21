@@ -9,7 +9,8 @@ use crate::wal::sync_dir;
 
 /// Builds one SSTable from entries given in strictly increasing key order.
 ///
-/// Bytes go to `<path>.tmp`; only `finish` gives the file its real name. So a
+/// Bytes go to `<path>.tmp`; the file only gets its real name
+/// once it is complete. So a
 /// crash at any point leaves either a complete table or a `.tmp` leftover,
 /// never a half-written file that looks real.
 pub(crate) struct Writer {
@@ -76,7 +77,21 @@ impl Writer {
 
     /// Write the index and footer, fsync, and rename into place. When this
     /// returns `Ok`, the table is durable.
-    pub(crate) fn finish(mut self, max_seq: u64) -> Result<()> {
+    pub(crate) fn finish(self, max_seq: u64) -> Result<()> {
+        let path = self.path.clone();
+        let tmp_path = self.seal(max_seq)?;
+        // Order matters: contents on disk first, then the name, then the
+        // directory entry that holds the name.
+        fs::rename(tmp_path, &path)?;
+        if let Some(dir) = path.parent() {
+            sync_dir(dir)?;
+        }
+        Ok(())
+    }
+
+    /// The first half of `finish`: the contents are complete and on disk, but
+    /// the file keeps its temporary name, which is returned.
+    pub(crate) fn seal(mut self, max_seq: u64) -> Result<PathBuf> {
         if !self.block.is_empty() {
             self.finish_block()?;
         }
@@ -97,15 +112,9 @@ impl Writer {
         footer.extend_from_slice(MAGIC);
         self.file.write_all(&footer)?;
 
-        // Order matters: contents on disk first, then the name, then the
-        // directory entry that holds the name.
         self.file.flush()?;
         self.file.get_ref().sync_all()?;
-        fs::rename(&self.tmp_path, &self.path)?;
-        if let Some(dir) = self.path.parent() {
-            sync_dir(dir)?;
-        }
-        Ok(())
+        Ok(self.tmp_path)
     }
 
     fn finish_block(&mut self) -> Result<()> {

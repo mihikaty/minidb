@@ -5,14 +5,15 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::db::tests::{assert_only_live_files, pairs, small};
-use crate::error::Error;
-use crate::files;
+use crate::db::Db;
+use crate::manifest::Manifest;
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
-/// Flush the memtable now, compacting if that fills level 0.
+/// Flush the memtable now, and wait for the compaction if that fills level 0.
 fn flush(db: &mut Db) -> Result<()> {
-    db.flush_and_compact()
+    db.flush()?;
+    db.wait_for_compaction()
 }
 
 fn ids(tables: &[Table]) -> Vec<u64> {
@@ -23,7 +24,7 @@ fn ids(tables: &[Table]) -> Vec<u64> {
 /// no tombstones.
 fn check_level1(db: &Db) -> Result<()> {
     let mut previous: Option<Vec<u8>> = None;
-    for table in &db.levels.l1 {
+    for table in &db.shared.levels().l1 {
         assert!(table.reader.entries() > 0, "empty table {}", table.id);
         for entry in table.reader.range(&[], None) {
             let (key, value) = entry?;
@@ -40,23 +41,23 @@ fn the_fourth_flush_moves_everything_to_level_1() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut db = Db::open_with(dir.path(), small(1000))?;
     for i in 0..4u8 {
-        assert_eq!(ids(&db.levels.l0).len(), usize::from(i));
+        assert_eq!(ids(&db.shared.levels().l0).len(), usize::from(i));
         db.put(b"same", &[i])?;
         db.put(&[b'k', i], b"v")?;
         flush(&mut db)?;
     }
-    assert_eq!(ids(&db.levels.l0), []);
-    assert_eq!(ids(&db.levels.l1), [5]);
+    assert_eq!(ids(&db.shared.levels().l0), []);
+    assert_eq!(ids(&db.shared.levels().l1), [5]);
     // One version of "same" is left, and it's the newest.
-    assert_eq!(db.levels.l1[0].reader.entries(), 5);
+    assert_eq!(db.shared.levels().l1[0].reader.entries(), 5);
     assert_eq!(db.get(b"same")?, Some(vec![3]));
     assert_only_live_files(&db)?;
 
     // The levels are remembered across a reopen.
     drop(db);
     let db = Db::open(dir.path())?;
-    assert_eq!(ids(&db.levels.l0), []);
-    assert_eq!(ids(&db.levels.l1), [5]);
+    assert_eq!(ids(&db.shared.levels().l0), []);
+    assert_eq!(ids(&db.shared.levels().l1), [5]);
     assert_eq!(db.len()?, 5);
     Ok(())
 }
@@ -74,7 +75,7 @@ fn six_level1_tables(dir: &Path) -> Result<Db> {
         db.memtable.insert(b"a".to_vec(), Some(b"1".to_vec()));
     }
     flush(&mut db)?;
-    assert_eq!(db.levels.l1.len(), 6);
+    assert_eq!(db.shared.levels().l1.len(), 6);
     check_level1(&db)?;
     Ok(db)
 }
@@ -83,14 +84,14 @@ fn six_level1_tables(dir: &Path) -> Result<Db> {
 fn only_overlapping_level_1_tables_are_rewritten() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut db = six_level1_tables(dir.path())?;
-    let before = ids(&db.levels.l1);
+    let before = ids(&db.shared.levels().l1);
 
     // Level 0 covers d..=f: the second and third tables, and no others.
     for key in [b"d", b"e", b"f", b"e"] {
         db.memtable.insert(key.to_vec(), Some(b"2".to_vec()));
         flush(&mut db)?;
     }
-    let after = ids(&db.levels.l1);
+    let after = ids(&db.shared.levels().l1);
     assert_eq!(after.len(), 6);
     for i in 0..6 {
         let rewritten = i == 1 || i == 2;
@@ -106,7 +107,14 @@ fn only_overlapping_level_1_tables_are_rewritten() -> Result<()> {
 fn a_lookup_reads_at_most_one_level_1_table() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = six_level1_tables(dir.path())?;
-    let reads = |db: &Db| -> u64 { db.levels.l1.iter().map(|t| t.reader.block_reads()).sum() };
+    let reads = |db: &Db| -> u64 {
+        db.shared
+            .levels()
+            .l1
+            .iter()
+            .map(|t| t.reader.block_reads())
+            .sum()
+    };
     for key in [&b"a"[..], b"aa", b"d", b"dd", b"l"] {
         let before = reads(&db);
         db.get(key)?;
@@ -136,7 +144,7 @@ fn a_deleted_key_does_not_come_back() -> Result<()> {
     }
     db.put(b"d", b"3")?;
     flush(&mut db)?;
-    assert!(db.levels.l0.is_empty());
+    assert!(db.shared.levels().l0.is_empty());
     check_level1(&db)?;
     assert_eq!(db.get(b"c")?, None);
     drop(db);
@@ -170,8 +178,9 @@ fn deleting_everything_leaves_no_tables_but_keeps_the_numbering() -> Result<()> 
 fn a_crash_at_any_compaction_step_loses_nothing() -> Result<()> {
     for step in [
         Step::OutputUnfinished,
-        Step::OutputRenamed,
         Step::OutputsWritten,
+        Step::OutputRenamed,
+        Step::OutputsRenamed,
         Step::SwapRecorded,
         Step::InputDeleted,
     ] {
@@ -193,11 +202,11 @@ fn a_crash_at_any_compaction_step_loses_nothing() -> Result<()> {
 
         // Compact a few times first, so level 1 takes part too.
         let mut i = 0;
-        while db.levels.l1.len() < 3 {
+        while db.shared.levels().l1.len() < 3 {
             write(&mut db, i)?;
             i += 1;
         }
-        db.crash_at = Some(step);
+        db.shared.crash_at(step);
         while write(&mut db, i).is_ok() {
             i += 1;
         }
@@ -237,11 +246,13 @@ fn a_torn_swap_loses_nothing() -> Result<()> {
     db.delete(b"c")?;
     flush(&mut db)?;
     db.put(b"l", b"2")?;
-    db.flush()?; // level 0 is full, but not compacted yet
+    db.shared.pause_at(Some(Step::OutputsWritten));
+    db.flush()?; // level 0 is full, but the swap can't happen yet
     let model = pairs(&db)?;
     let before = fs::read(&manifest)?.len();
-    db.crash_at = Some(Step::SwapRecorded);
-    assert!(db.compact().is_err());
+    db.shared.crash_at(Step::SwapRecorded);
+    db.shared.pause_at(None);
+    assert!(db.wait_for_compaction().is_err());
     drop(db);
     let after = fs::read(&manifest)?.len();
     assert!(after > before);
@@ -255,8 +266,14 @@ fn a_torn_swap_loses_nothing() -> Result<()> {
         let bytes = fs::read(&manifest)?;
         fs::write(copy.path().join("MANIFEST"), &bytes[..cut])?;
 
+        // Look at the manifest directly, because opening the database starts the
+        // compaction again and `db` might already show its result.
+        let manifest = Manifest::open(copy.path(), std::iter::empty())?;
+        let waiting = manifest.tables().len() - manifest.level1().len();
+        assert_eq!(waiting, if cut == after { 0 } else { 4 }, "cut at {cut}");
+        drop(manifest);
+
         let mut db = Db::open_with(copy.path(), small(4))?;
-        assert_eq!(db.levels.l0.len(), if cut == after { 0 } else { 4 });
         assert_eq!(pairs(&db)?, model, "cut at {cut}");
         assert_only_live_files(&db)?;
         db.put(b"later", b"x")?;
@@ -282,13 +299,215 @@ fn a_damaged_input_stops_compaction() -> Result<()> {
     fs::write(&path, &bytes)?;
 
     db.put(b"d", b"1")?;
-    assert!(matches!(flush(&mut db), Err(Error::Corruption(_))));
+    db.flush()?; // the flush itself is fine
+    while !db.shared.has_failed() {
+        std::thread::yield_now();
+    }
+    // The next write is told why, and it doesn't happen.
+    assert!(matches!(db.put(b"e", b"1"), Err(Error::Corruption(_))));
+    assert!(matches!(db.put(b"e", b"1"), Err(Error::Poisoned)));
+    assert!(matches!(db.wait_for_compaction(), Err(Error::Poisoned)));
+    assert_eq!(db.get(b"e")?, None);
     drop(db);
     let db = Db::open(dir.path())?;
-    assert_eq!(ids(&db.levels.l0), [1, 2, 3, 4]);
+    assert_eq!(ids(&db.shared.levels().l0), [1, 2, 3, 4]);
     // Table 4 is asked first, so only lookups that reach table 2 fail.
     assert_eq!(db.get(b"d")?, Some(b"1".to_vec()));
     assert!(matches!(db.get(b"b"), Err(Error::Corruption(_))));
+    Ok(())
+}
+
+/// Level 0 is full of a, b, c, d (and an old value of "same"), and the merge has
+/// been stopped right before it would swap the tables.
+fn paused_before_the_swap(dir: &Path) -> Result<Db> {
+    let mut db = Db::open_with(dir, small(1000))?;
+    db.shared.pause_at(Some(Step::OutputsWritten));
+    for key in [b"a", b"b", b"c", b"d"] {
+        db.put(key, b"old")?;
+        db.put(b"same", key)?;
+        db.flush()?;
+    }
+    while !db.shared.is_paused() {
+        std::thread::yield_now();
+    }
+    Ok(db)
+}
+
+/// The case the whole design is about: writes, deletes and flushes land while a
+/// merge of older tables is running. None of them may be undone by its result.
+#[test]
+fn flushes_during_a_compaction_stay_on_top_of_its_result() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = paused_before_the_swap(dir.path())?;
+    db.put(b"a", b"new")?;
+    db.delete(b"b")?;
+    db.flush()?;
+    db.put(b"same", b"new")?;
+    db.flush()?;
+    db.put(b"e", b"new")?; // still in the memtable
+    let model = pairs(&db)?;
+    assert_eq!(model.len(), 5);
+    assert_eq!(model.get(&b"a"[..]), Some(&b"new".to_vec()));
+    assert_eq!(ids(&db.shared.levels().l0), [1, 2, 3, 4, 5, 6]);
+
+    db.shared.pause_at(None);
+    db.wait_for_compaction()?;
+    // The merged table is numbered after the flushes that overtook it.
+    assert_eq!(ids(&db.shared.levels().l0), [5, 6]);
+    assert_eq!(ids(&db.shared.levels().l1), [7]);
+    assert_eq!(pairs(&db)?, model);
+    assert_eq!(db.get(b"b")?, None);
+    assert_only_live_files(&db)?;
+
+    drop(db);
+    let db = Db::open(dir.path())?;
+    assert_eq!(ids(&db.shared.levels().l0), [5, 6]);
+    assert_eq!(pairs(&db)?, model);
+    Ok(())
+}
+
+/// A scan that has started keeps its tables, even after a compaction has
+/// replaced them and deleted the files.
+#[test]
+fn a_scan_survives_a_compaction_finishing_under_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = paused_before_the_swap(dir.path())?;
+    let expected = pairs(&db)?;
+    let snapshot = db.shared.levels();
+    let mut scan = db.scan(b"", &[0xff])?;
+    let first = scan.next().transpose()?;
+    assert_eq!(first, Some((b"a".to_vec(), b"old".to_vec())));
+
+    db.shared.pause_at(None);
+    db.wait_for_compaction()?;
+    for id in 1..=4 {
+        assert!(!table_path(dir.path(), id).exists());
+    }
+
+    let rest: Model = scan.collect::<Result<_>>()?;
+    assert_eq!(rest.len(), expected.len() - 1);
+    assert!(rest.iter().all(|(k, v)| expected.get(k) == Some(v)));
+    // The old set as a whole still answers, and so does the new one.
+    assert_eq!(ids(&snapshot.l0), [1, 2, 3, 4]);
+    assert_eq!(snapshot.get(b"same")?, Some(Some(b"d".to_vec())));
+    assert_eq!(pairs(&db)?, expected);
+    Ok(())
+}
+
+/// When compaction can't keep up, writes wait instead of piling up tables.
+#[test]
+fn a_flush_waits_when_level_0_is_full() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = paused_before_the_swap(dir.path())?;
+    while db.shared.levels().l0.len() < L0_STOP {
+        db.put(b"x", b"1")?;
+        db.flush()?;
+    }
+    db.put(b"y", b"1")?;
+
+    let shared = Arc::clone(&db.shared);
+    let writer = std::thread::spawn(move || db.flush().map(|()| db));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!writer.is_finished(), "the flush didn't wait");
+    assert_eq!(shared.levels().l0.len(), L0_STOP);
+
+    shared.pause_at(None);
+    let db = writer.join().unwrap()?;
+    db.wait_for_compaction()?;
+    assert_eq!(pairs(&db)?.len(), 7);
+    assert_only_live_files(&db)
+}
+
+/// A writer waiting for room must hear about it if the compaction it is waiting
+/// for fails, or it would wait forever.
+#[test]
+fn a_waiting_flush_fails_if_the_compaction_does() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = paused_before_the_swap(dir.path())?;
+    while db.shared.levels().l0.len() < L0_STOP {
+        db.put(b"x", b"1")?;
+        db.flush()?;
+    }
+    db.put(b"y", b"1")?;
+    let model = pairs(&db)?;
+    let shared = Arc::clone(&db.shared);
+    let writer = std::thread::spawn(move || (db.flush(), db));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    shared.crash_at(Step::OutputsWritten);
+    shared.pause_at(None);
+    let (result, db) = writer.join().unwrap();
+    assert!(matches!(result, Err(Error::Io(_))));
+    assert_eq!(pairs(&db)?, model); // reads still work
+    drop(shared);
+    drop(db);
+    let db = Db::open(dir.path())?;
+    assert_eq!(pairs(&db)?, model);
+    assert_only_live_files(&db)
+}
+
+/// Dropping the database in the middle of a compaction neither hangs nor loses
+/// anything, and leaves no half-written files. Before the merge is complete it
+/// is given up; after that, the swap still goes through.
+#[test]
+fn closing_during_a_compaction_is_clean() -> Result<()> {
+    for (step, finishes) in [
+        (Step::OutputUnfinished, false),
+        (Step::OutputsWritten, true),
+        (Step::SwapRecorded, true),
+        (Step::InputDeleted, true),
+    ] {
+        let dir = tempfile::tempdir()?;
+        // The limit makes the merge produce several tables, so there is always a
+        // next one at which to notice that the database is closing.
+        let mut db = Db::open_with(dir.path(), small(4))?;
+        db.shared.pause_at(Some(step));
+        for i in 0..4u8 {
+            for key in b'a'..=b'j' {
+                db.memtable.insert(vec![key], Some(vec![i; 3]));
+            }
+            db.flush()?;
+        }
+        while !db.shared.is_paused() {
+            std::thread::yield_now();
+        }
+        let model = pairs(&db)?;
+        assert_eq!(model.len(), 10);
+        drop(db);
+
+        let found = files::list(dir.path())?;
+        assert!(found.unfinished.is_empty(), "{step:?}");
+        let old_tables_left = found.tables.contains_key(&1);
+        assert_eq!(old_tables_left, !finishes, "{step:?}");
+
+        // Opening picks up a compaction that was given up, without any writes.
+        let db = Db::open_with(dir.path(), small(4))?;
+        assert_eq!(pairs(&db)?, model, "{step:?}");
+        assert_only_live_files(&db)?;
+        assert!(db.shared.levels().l0.is_empty());
+        assert_eq!(pairs(&db)?, model, "{step:?}");
+    }
+    Ok(())
+}
+
+/// A panic in the thread must reach the next write as an error.
+#[test]
+fn a_panicking_compaction_is_reported() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Db::open_with(dir.path(), small(1000))?;
+    db.shared.panic_at(Step::OutputsRenamed);
+    for key in [b"a", b"b", b"c", b"d"] {
+        db.put(key, b"1")?;
+        db.flush()?;
+    }
+    let error = db.wait_for_compaction().unwrap_err();
+    assert!(error.to_string().contains("panicked"), "{error}");
+    assert!(matches!(db.put(b"e", b"1"), Err(Error::Poisoned)));
+    assert_eq!(pairs(&db)?.len(), 4);
+    drop(db);
+    let db = Db::open(dir.path())?;
+    assert_only_live_files(&db)?;
+    assert_eq!(pairs(&db)?.len(), 4);
     Ok(())
 }
 
@@ -311,7 +530,11 @@ fn action() -> impl Strategy<Value = Action> {
 
 /// Like `tests/m3_random.rs`, but longer, and looking at the files as well as
 /// the answers.
-fn check(actions: Vec<Action>) -> Result<()> {
+///
+/// With `settle`, every compaction finishes before the next action, so the files
+/// can be checked each time. Without it, compactions overlap with whatever comes
+/// next, which is what happens in real use.
+fn check(actions: Vec<Action>, settle: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let options = crate::Options {
         sync: crate::SyncMode::OsDecides,
@@ -321,7 +544,7 @@ fn check(actions: Vec<Action>) -> Result<()> {
     let mut model = Model::new();
     let mut compactions = 0;
     for action in actions {
-        let level1 = ids(&db.levels.l1);
+        let level1 = ids(&db.shared.levels().l1);
         match action {
             Action::Put(k, v) => {
                 db.put(&k, &v)?;
@@ -336,11 +559,17 @@ fn check(actions: Vec<Action>) -> Result<()> {
                 db = Db::open_with(dir.path(), options)?;
             }
         }
-        assert!(db.levels.l0.len() < L0_LIMIT);
-        if ids(&db.levels.l1) != level1 {
+        if settle {
+            db.wait_for_compaction()?;
+            assert!(db.shared.levels().l0.len() < L0_LIMIT);
+        }
+        assert!(db.shared.levels().l0.len() <= L0_STOP);
+        if ids(&db.shared.levels().l1) != level1 {
             compactions += 1;
             check_level1(&db)?;
-            assert_only_live_files(&db)?;
+            if settle {
+                assert_only_live_files(&db)?;
+            }
             assert_eq!(pairs(&db)?, model);
             for key in model.keys() {
                 assert_eq!(db.get(key)?.as_ref(), model.get(key));
@@ -348,7 +577,10 @@ fn check(actions: Vec<Action>) -> Result<()> {
         }
     }
     assert_eq!(pairs(&db)?, model);
-    assert!(compactions > 0, "the run never compacted");
+    assert_only_live_files(&db)?;
+    check_level1(&db)?;
+    assert_eq!(pairs(&db)?, model);
+    assert!(!settle || compactions > 0, "the run never compacted");
     Ok(())
 }
 
@@ -358,7 +590,8 @@ proptest! {
     #[test]
     fn random_operations_match_a_btreemap(
         actions in prop::collection::vec(action(), 200..500),
+        settle in any::<bool>(),
     ) {
-        check(actions).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        check(actions, settle).map_err(|e| TestCaseError::fail(e.to_string()))?;
     }
 }

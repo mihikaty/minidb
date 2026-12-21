@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::ops::Bound;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 use crate::error::{Error, Result};
 use crate::files::{self, log_path, table_path, Listing};
@@ -14,6 +16,9 @@ use crate::wal::record::{Op, Record, MAX_KEY_LEN, MAX_VALUE_LEN};
 use crate::wal::{Recovery, SyncMode, Wal};
 
 mod compaction;
+mod shared;
+
+use shared::{Shared, Step};
 
 /// Name of the lock file inside the database directory.
 const LOCK_FILE_NAME: &str = "LOCK";
@@ -38,31 +43,6 @@ impl Default for Options {
     }
 }
 
-/// The points between the steps of a flush or compaction, where tests inject a
-/// crash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Step {
-    /// The table is written but still has its `.tmp` name.
-    TableWritten,
-    /// The table is durable; the old log is still the current one.
-    TableRenamed,
-    /// The new log exists; the manifest doesn't list the table yet.
-    NewLogCreated,
-    /// The manifest lists the table; the old log hasn't been deleted.
-    ManifestUpdated,
-    /// Compaction: a merged table is written but still has its `.tmp` name.
-    OutputUnfinished,
-    /// Compaction: one merged table is durable; more may follow.
-    OutputRenamed,
-    /// Compaction: every merged table is durable; the manifest doesn't know.
-    OutputsWritten,
-    /// Compaction: the manifest has switched to the merged tables; the old
-    /// files are all still there.
-    SwapRecorded,
-    /// Compaction: only some of the old files have been deleted.
-    InputDeleted,
-}
-
 /// The database handle.
 ///
 /// Keys and values are raw bytes (`Vec<u8>`), not strings. Real storage
@@ -71,34 +51,29 @@ enum Step {
 ///
 /// Every write goes to the write-ahead log first, then to the in-memory
 /// sorted map (the memtable). A full memtable is flushed to an SSTable and a
-/// new log is started. When enough tables have been flushed, they are merged
-/// (compaction). Reads check the memtable, then tables newest first.
+/// new log is started. When enough tables have been flushed, a background thread
+/// merges them (compaction). Reads check the memtable, then tables newest first.
+///
+/// To use one database from several threads, put it in an `RwLock`: reads take
+/// `&self` and can run side by side, writes take `&mut self` and need it alone.
+/// Compaction doesn't need that lock.
 #[derive(Debug)]
 pub struct Db {
-    dir: PathBuf,
-    options: Options,
+    /// The tables and the manifest, which the compaction thread uses too.
+    shared: Arc<Shared>,
+    /// The compaction thread. Only `None` while the database is being dropped.
+    compactor: Option<JoinHandle<()>>,
     /// A deleted key stays here as `None` (a tombstone). Forgetting it would
     /// bring back its old value from an older table.
     memtable: BTreeMap<Vec<u8>, Value>,
     /// Key and value bytes written since the last flush.
     memtable_bytes: usize,
-    /// The tables on disk.
-    levels: Levels,
-    /// The record on disk of which tables are live.
-    manifest: Manifest,
     wal: Wal,
     log_number: u64,
     /// Sequence number for the next write. Starts after the last one in the
     /// tables and log, so numbers keep increasing across restarts.
     next_seq: u64,
     recovery: Recovery,
-    /// Set if a flush or compaction fails partway. After a flush, the current
-    /// log may already be covered by a table, so anything appended to it would
-    /// be thrown away on the next open. After a compaction, the manifest may or
-    /// may not have switched tables. Reopening settles both.
-    upkeep_failed: bool,
-    #[cfg(test)]
-    crash_at: Option<Step>,
     /// Held for as long as the `Db` exists. The OS releases the lock when
     /// the file is closed, including when the process crashes, so a stale
     /// lock can never block a restart.
@@ -131,6 +106,7 @@ impl Db {
             })?;
             let reader = sst::Reader::open(path)?;
             last_seq = last_seq.max(reader.max_seq());
+            let reader = Arc::new(reader);
             tables.push(Table { id, reader });
         }
         let levels = Levels::new(tables, manifest.level1());
@@ -165,27 +141,28 @@ impl Db {
         }
         let wal = replay(log_number)?;
 
+        let shared = Arc::new(Shared::new(dir, options, manifest, levels));
+        let for_thread = Arc::clone(&shared);
+        let compactor = thread::Builder::new()
+            .name("minidb-compaction".to_string())
+            .spawn(move || compaction::run(&for_thread))?;
+
         Ok(Self {
-            dir,
-            options,
+            shared,
+            compactor: Some(compactor),
             memtable,
             memtable_bytes,
-            levels,
-            manifest,
             wal,
             log_number,
             next_seq: last_seq + 1,
             recovery,
-            upkeep_failed: false,
-            #[cfg(test)]
-            crash_at: None,
             _lock: lock,
         })
     }
 
     /// The directory this database lives in.
     pub fn path(&self) -> &Path {
-        &self.dir
+        &self.shared.dir
     }
 
     /// What replaying the log found when this database was opened.
@@ -215,7 +192,7 @@ impl Db {
         if let Some(value) = self.memtable.get(key) {
             return Ok(value.clone());
         }
-        Ok(self.levels.get(key)?.flatten())
+        Ok(self.shared.levels().get(key)?.flatten())
     }
 
     /// Remove `key`. Deleting a key that doesn't exist is not an error.
@@ -270,8 +247,17 @@ impl Db {
                 .range::<[u8], _>(bounds)
                 .map(|(k, v)| Ok((k.clone(), v.clone()))),
         )];
-        sources.extend(self.levels.sources(start, end));
+        sources.extend(self.shared.levels().sources(start, end));
         Scan::new(sources)
+    }
+
+    /// Wait until no compaction is running or due.
+    ///
+    /// Never needed for correct results. It's for measuring disk usage or read
+    /// speed at a settled point, and for finding out whether the last compaction
+    /// worked: with no write after it, there is nothing else to return its error.
+    pub fn wait_for_compaction(&self) -> Result<()> {
+        self.shared.wait_until_idle()
     }
 
     /// The write path: log first, then memory.
@@ -279,17 +265,16 @@ impl Db {
     /// If the log append fails, the memtable is untouched and the sequence
     /// number isn't used up, so memory never holds a write the log lacks.
     ///
-    /// A due flush (and any compaction it triggers) happens before the new write
-    /// is logged. That way, if it fails, the error truthfully means "this write didn't happen".
+    /// A due flush happens before the new write is logged, and so does the check
+    /// for a failed compaction. That way, if either gives an error, it
+    /// truthfully means "this write didn't happen".
     fn write(&mut self, op: Op) -> Result<()> {
-        if self.upkeep_failed || self.wal.is_poisoned() {
+        self.shared.check()?;
+        if self.wal.is_poisoned() {
             return Err(Error::Poisoned);
         }
-        if self.memtable_bytes >= self.options.memtable_limit && !self.memtable.is_empty() {
-            if let Err(e) = self.flush_and_compact() {
-                self.upkeep_failed = true;
-                return Err(e);
-            }
+        if self.memtable_bytes >= self.shared.options.memtable_limit && !self.memtable.is_empty() {
+            self.flush()?;
         }
 
         let record = Record {
@@ -302,14 +287,15 @@ impl Db {
         Ok(())
     }
 
-    /// Both run inside the write that triggers them, so that write is slow.
-    /// Task 4.3 moves compaction to its own thread.
-    fn flush_and_compact(&mut self) -> Result<()> {
-        self.flush()?;
-        if self.levels.l0.len() >= compaction::L0_LIMIT {
-            self.compact()?;
+    /// Flush the memtable, first waiting for room in level 0 if compaction has
+    /// fallen behind. If it fails, no more writes are accepted.
+    fn flush(&mut self) -> Result<()> {
+        self.shared.wait_for_room()?;
+        let result = self.write_memtable();
+        if result.is_err() {
+            self.shared.fail(None); // the caller gets the reason
         }
-        Ok(())
+        result
     }
 
     /// Turn the memtable into a table and start a new log.
@@ -318,35 +304,40 @@ impl Db {
     /// from, so a crash between any two of them loses nothing. Step 4 is the
     /// moment the flush "happens": before it, a reopen ignores the table and
     /// replays the old log; after it, a reopen uses the table.
-    fn flush(&mut self) -> Result<()> {
+    ///
+    /// The manifest stays locked throughout. That makes a compaction wait before
+    /// its last step, but nobody is waiting for the compaction.
+    fn write_memtable(&mut self) -> Result<()> {
+        let shared = Arc::clone(&self.shared);
+        let mut manifest = shared.manifest();
+
         // 1. Write the table under a temporary name.
-        let id = self.manifest.next_table_id();
-        let path = table_path(&self.dir, id);
+        let id = manifest.next_table_id();
+        let path = table_path(&shared.dir, id);
         let mut writer = sst::Writer::create(&path)?;
         for (key, value) in &self.memtable {
             writer.add(key, value.as_deref())?;
         }
-        self.crash_point(Step::TableWritten)?;
+        shared.crash_point(Step::TableWritten)?;
 
         // 2. fsync it and give it its real name.
         writer.finish(self.next_seq - 1)?;
-        self.crash_point(Step::TableRenamed)?;
-        let reader = sst::Reader::open(&path)?;
+        shared.crash_point(Step::TableRenamed)?;
+        let reader = Arc::new(sst::Reader::open(&path)?);
 
         // 3. Start the next log. Doing this before step 4 means the log after
         //    the last flushed one always exists (`check_unlisted_tables`
         //    relies on that).
         let next = self.log_number + 1;
-        let (wal, _, _) = Wal::open(&log_path(&self.dir, next), self.options.sync, |_| {})?;
-        self.crash_point(Step::NewLogCreated)?;
+        let (wal, _, _) = Wal::open(&log_path(&shared.dir, next), shared.options.sync, |_| {})?;
+        shared.crash_point(Step::NewLogCreated)?;
 
         // 4. Record the table and the log it replaces, in one edit.
-        self.manifest
-            .append(&[Change::AddTable(id), Change::FlushedLog(self.log_number)])?;
-        self.crash_point(Step::ManifestUpdated)?;
+        manifest.append(&[Change::AddTable(id), Change::FlushedLog(self.log_number)])?;
+        shared.crash_point(Step::ManifestUpdated)?;
 
         // 5. Delete the logs the table has replaced.
-        for (number, path) in files::list(&self.dir)?.logs {
+        for (number, path) in files::list(&shared.dir)?.logs {
             if number <= self.log_number {
                 fs::remove_file(path)?;
             }
@@ -354,20 +345,25 @@ impl Db {
 
         self.wal = wal;
         self.log_number = next;
-        self.levels.l0.push(Table { id, reader });
+        shared.change_levels(|levels| levels.l0.push(Table { id, reader }));
         self.memtable.clear();
         self.memtable_bytes = 0;
         Ok(())
     }
+}
 
-    /// Does nothing outside tests.
-    fn crash_point(&self, step: Step) -> Result<()> {
-        #[cfg(test)]
-        if self.crash_at == Some(step) {
-            return Err(Error::Io(std::io::Error::other("injected crash")));
+impl Drop for Db {
+    /// Stop the compaction thread and wait for it. This has to happen before the
+    /// `LOCK` file is released, or the thread could still be changing files after
+    /// someone else has opened the database.
+    ///
+    /// A merge that is still running is abandoned; the next open starts it again.
+    fn drop(&mut self) {
+        self.shared.close();
+        if let Some(thread) = self.compactor.take() {
+            // An error means it panicked, and there is nothing left to clean up.
+            let _ = thread.join();
         }
-        let _ = step;
-        Ok(())
     }
 }
 
@@ -469,15 +465,15 @@ mod tests {
     /// The directory holds the manifest's tables, the current log, and no
     /// leftovers.
     pub(super) fn assert_only_live_files(db: &Db) -> Result<()> {
-        let found = files::list(&db.dir)?;
+        db.wait_for_compaction()?;
+        let found = files::list(db.path())?;
+        let levels = db.shared.levels();
+        let manifest = db.shared.manifest();
         assert!(found.unfinished.is_empty());
-        assert!(found.tables.keys().eq(db.manifest.tables()));
-        let open = db.levels.l0.iter().chain(&db.levels.l1).map(|t| t.id);
-        assert_eq!(&open.collect::<BTreeSet<_>>(), db.manifest.tables());
-        assert!(found
-            .logs
-            .keys()
-            .all(|&n| Some(n) > db.manifest.flushed_log()));
+        assert!(found.tables.keys().eq(manifest.tables()));
+        let open = levels.l0.iter().chain(&levels.l1).map(|t| t.id);
+        assert_eq!(&open.collect::<BTreeSet<_>>(), manifest.tables());
+        assert!(found.logs.keys().all(|&n| Some(n) > manifest.flushed_log()));
         assert!(found.logs.contains_key(&db.log_number));
         Ok(())
     }
@@ -515,7 +511,7 @@ mod tests {
         db.delete(b"gone")?;
         db.put(b"kept", b"new")?;
         db.put(b"last", b"x")?;
-        assert_eq!(db.levels.l0.len(), 2);
+        assert_eq!(db.shared.levels().l0.len(), 2);
         drop(db);
 
         let db = Db::open(dir.path())?;
@@ -537,11 +533,11 @@ mod tests {
         for i in 0..40 {
             db.put(format!("k{i:02}").as_bytes(), &value)?;
         }
-        assert!(db.levels.l0.is_empty(), "flushed below 4 MB");
+        assert!(db.shared.levels().l0.is_empty(), "flushed below 4 MB");
         for i in 40..50 {
             db.put(format!("k{i:02}").as_bytes(), &value)?;
         }
-        assert_eq!(db.levels.l0.len(), 1);
+        assert_eq!(db.shared.levels().l0.len(), 1);
         assert_eq!(db.len()?, 50);
         let found = files::list(dir.path())?;
         assert_eq!(found.tables.keys().collect::<Vec<_>>(), [&1]);
@@ -567,11 +563,11 @@ mod tests {
                 db.put(&key, b"0123456789")?;
                 model.insert(key, b"0123456789".to_vec());
             }
-            assert!(!db.levels.l0.is_empty());
+            assert!(!db.shared.levels().l0.is_empty());
             db.delete(b"key0")?;
             model.remove(&b"key0"[..]);
 
-            db.crash_at = Some(step);
+            db.shared.crash_at(step);
             let mut i = 10;
             loop {
                 let key = format!("key{i}").into_bytes();
@@ -641,7 +637,7 @@ mod tests {
         db.put(b"a", b"1")?;
         db.put(b"b", b"2")?; // flushes a
         let before = fs::read(&manifest)?.len();
-        db.crash_at = Some(Step::ManifestUpdated);
+        db.shared.crash_at(Step::ManifestUpdated);
         assert!(db.put(b"c", b"3").is_err()); // flushes b, then "crashes"
         let model = pairs(&db)?;
         assert_eq!(model.len(), 2);
