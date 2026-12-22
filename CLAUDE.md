@@ -19,8 +19,11 @@ Read README.md (design) and docs/devlog.md (decisions so far) before starting wo
 Done: Task 1 (in-memory KV), Task 2 (WAL, replay, torn tails, LOCK file, crash test),
 Task 3 (tombstones, SSTable writer/reader, flush at ~4 MB, merged reads, random test vs BTreeMap).
 
-## Next: Task 4, manifest, compaction, bloom filters
-Acceptance criteria to be added by me. Known gaps to fix here: no compaction yet, so reads slow
-down as tables pile up, and every table keeps a file open.
+Task 4 so far (opened by the daily automation, merged): 4.1 manifest, 4.2 compaction (L0 into L1),
+4.3 compaction on a background thread.
+
+## Next: Task 4, remaining: bloom filters, benchmarks
+Acceptance criteria to be added by me. Known gaps to fix here: no bloom filters yet, and every
+table keeps a file open.
 
 Later: Task 5 (benchmarks + write-up), Task 6 (HNSW vector index persisted through the engine).
