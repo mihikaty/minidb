@@ -23,56 +23,50 @@ struct BlockHandle {
 pub(crate) struct Reader {
     file: File,
     index: Vec<BlockHandle>,
+    /// `None` for a version 1 table, which has no filter.
+    filter: Option<bloom::Filter>,
     max_seq: u64,
     #[cfg_attr(not(test), allow(dead_code))] // only tests ask for it
     entries: u64,
     /// Data blocks read since open, so tests can check "one per lookup".
     block_reads: AtomicU64,
+    /// Calls to `get`, and how many of them the filter answered alone, so
+    /// tests can measure how often a table is skipped.
+    lookups: AtomicU64,
+    filter_skips: AtomicU64,
 }
 
 impl Reader {
-    /// Open a table, verifying its footer and index.
+    /// Open a table, verifying its footer, filter and index.
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let file = File::open(path)?;
         let file_len = file.metadata()?.len();
-        let footer_at = file_len
-            .checked_sub(FOOTER_LEN as u64)
-            .ok_or_else(|| corrupt("file is shorter than a footer"))?;
+        let footer = read_footer(&file, file_len)?;
 
-        let mut footer = [0u8; FOOTER_LEN];
-        read_exact_at(&file, &mut footer, footer_at)?;
-        if !footer.ends_with(MAGIC) {
-            return Err(corrupt("bad magic number"));
-        }
-        let mut fields = &footer[..];
-        let index_offset = take_u64(&mut fields)?;
-        let index_len = take_u64(&mut fields)?;
-        let max_seq = take_u64(&mut fields)?;
-        let entries = take_u64(&mut fields)?;
-        let version = take_u32(&mut fields)?;
-        if take_u32(&mut fields)? != crc32c::crc32c(&footer[..FOOTER_CHECKED_LEN]) {
-            return Err(corrupt("footer checksum mismatch"));
-        }
-        if version != VERSION {
-            return Err(corrupt(format!("unknown version {version}")));
-        }
-        // Checked before allocating, so a bad length can't ask for huge memory.
-        let index_end = index_offset
-            .checked_add(index_len)
-            .and_then(|end| end.checked_add(CRC_LEN as u64));
-        if index_end != Some(footer_at) {
-            return Err(corrupt("index does not end at the footer"));
-        }
-
-        let raw = read_checked(&file, index_offset, index_len as usize, "index")?;
-        let index = parse_index(&raw, index_offset)?;
+        let filter = match footer.filter {
+            Some((offset, len)) => {
+                let raw = read_checked(&file, offset, len as usize, "filter")?;
+                Some(bloom::Filter::decode(raw)?)
+            }
+            None => None,
+        };
+        let raw = read_checked(
+            &file,
+            footer.index_offset,
+            footer.index_len as usize,
+            "index",
+        )?;
+        let index = parse_index(&raw, footer.data_len)?;
 
         Ok(Self {
             file,
             index,
-            max_seq,
-            entries,
+            filter,
+            max_seq: footer.max_seq,
+            entries: footer.entries,
             block_reads: AtomicU64::new(0),
+            lookups: AtomicU64::new(0),
+            filter_skips: AtomicU64::new(0),
         })
     }
 
@@ -82,6 +76,15 @@ impl Reader {
     /// inner one is the value or a tombstone. The difference matters: `None`
     /// means "ask an older table", `Some(None)` means "deleted, stop here".
     pub(crate) fn get(&self, key: &[u8]) -> Result<Option<Value>> {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        // The filter first: a "no" costs a few hashes and no disk read. Most
+        // lookups end here, because a key lives in at most one table of each
+        // level, and a read asks every level 0 table that might hold it.
+        if self.filter.as_ref().is_some_and(|f| !f.may_contain(key)) {
+            self.filter_skips.fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+
         // The first block whose last key is >= `key` is the only one that
         // can hold it.
         let i = self.index.partition_point(|b| b.last_key.as_slice() < key);
@@ -151,6 +154,102 @@ impl Reader {
     pub(crate) fn block_reads(&self) -> u64 {
         self.block_reads.load(Ordering::Relaxed)
     }
+
+    /// Calls to `get` since the table was opened.
+    #[cfg(test)]
+    pub(crate) fn lookups(&self) -> u64 {
+        self.lookups.load(Ordering::Relaxed)
+    }
+
+    /// Calls to `get` that the filter answered without reading anything.
+    #[cfg(test)]
+    pub(crate) fn filter_skips(&self) -> u64 {
+        self.filter_skips.load(Ordering::Relaxed)
+    }
+
+    /// Whether the table has a filter (version 2) or not (version 1).
+    #[cfg(test)]
+    pub(crate) fn has_filter(&self) -> bool {
+        self.filter.is_some()
+    }
+}
+
+/// What the footer says about where everything is.
+struct Footer {
+    /// The data blocks fill the file from 0 to here.
+    data_len: u64,
+    /// Offset and length of the filter block, if the table has one.
+    filter: Option<(u64, u64)>,
+    index_offset: u64,
+    index_len: u64,
+    max_seq: u64,
+    entries: u64,
+}
+
+/// Read and check the footer, and check that the sections it points to
+/// follow each other with no gaps: data, filter, index, footer.
+fn read_footer(file: &File, file_len: u64) -> Result<Footer> {
+    // The tail is the same in every version, and says how long the rest is.
+    let mut tail = [0u8; FOOTER_TAIL_LEN];
+    let tail_at = file_len
+        .checked_sub(FOOTER_TAIL_LEN as u64)
+        .ok_or_else(|| corrupt("file is shorter than a footer"))?;
+    read_exact_at(file, &mut tail, tail_at)?;
+    if !tail.ends_with(MAGIC) {
+        return Err(corrupt("bad magic number"));
+    }
+    let version = take_u32(&mut &tail[..])?;
+    let footer_len = match version {
+        VERSION_NO_FILTER => FOOTER_V1_LEN,
+        VERSION => FOOTER_V2_LEN,
+        other => return Err(corrupt(format!("unknown version {other}"))),
+    };
+
+    let footer_at = file_len
+        .checked_sub(footer_len as u64)
+        .ok_or_else(|| corrupt("file is shorter than a footer"))?;
+    let mut footer = vec![0u8; footer_len];
+    read_exact_at(file, &mut footer, footer_at)?;
+    // Everything before the checksum is covered by it, version included.
+    let checked_len = footer_len - 4 - MAGIC.len();
+    let mut stored = &footer[checked_len..];
+    if take_u32(&mut stored)? != crc32c::crc32c(&footer[..checked_len]) {
+        return Err(corrupt("footer checksum mismatch"));
+    }
+
+    let mut fields = &footer[..];
+    let index_offset = take_u64(&mut fields)?;
+    let index_len = take_u64(&mut fields)?;
+    let filter = match version {
+        VERSION_NO_FILTER => None,
+        _ => Some((take_u64(&mut fields)?, take_u64(&mut fields)?)),
+    };
+    let max_seq = take_u64(&mut fields)?;
+    let entries = take_u64(&mut fields)?;
+
+    // Checked before allocating, so a bad length can't ask for huge memory.
+    if section_end(index_offset, index_len) != Some(footer_at) {
+        return Err(corrupt("index does not end at the footer"));
+    }
+    let data_len = match filter {
+        Some((offset, len)) if section_end(offset, len) == Some(index_offset) => offset,
+        Some(_) => return Err(corrupt("filter does not end at the index")),
+        None => index_offset,
+    };
+    Ok(Footer {
+        data_len,
+        filter,
+        index_offset,
+        index_len,
+        max_seq,
+        entries,
+    })
+}
+
+/// Where a section of `len` bytes plus its checksum ends, if that fits in a
+/// `u64`.
+fn section_end(offset: u64, len: u64) -> Option<u64> {
+    offset.checked_add(len)?.checked_add(CRC_LEN as u64)
 }
 
 /// Iterator over part of one table. See [`Reader::range`].

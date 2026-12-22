@@ -22,6 +22,9 @@ pub(crate) struct Writer {
     /// The encoded index, one item per finished block.
     index: Vec<u8>,
     last_key: Option<Vec<u8>>,
+    /// Hashes of every key so far. `None` writes a version 1 table, which
+    /// only tests do, to check old tables still open.
+    filter: Option<bloom::Builder>,
     /// Bytes written to the file so far.
     offset: u64,
     entries: u64,
@@ -29,6 +32,17 @@ pub(crate) struct Writer {
 
 impl Writer {
     pub(crate) fn create(path: &Path) -> Result<Self> {
+        Self::create_with(path, Some(bloom::Builder::default()))
+    }
+
+    /// A writer for the old format without a filter, as written before
+    /// Task 4.4.
+    #[cfg(test)]
+    pub(crate) fn create_v1(path: &Path) -> Result<Self> {
+        Self::create_with(path, None)
+    }
+
+    fn create_with(path: &Path, filter: Option<bloom::Builder>) -> Result<Self> {
         let tmp_path = path.with_extension("sst.tmp");
         let file = BufWriter::new(File::create(&tmp_path)?);
         Ok(Self {
@@ -38,6 +52,7 @@ impl Writer {
             block: Vec::new(),
             index: Vec::new(),
             last_key: None,
+            filter,
             offset: 0,
             entries: 0,
         })
@@ -70,6 +85,11 @@ impl Writer {
         self.block.extend_from_slice(key);
         self.block.extend_from_slice(value);
 
+        // Tombstones go in the filter too: a lookup must find them to know the
+        // key was deleted, instead of going on to an older table.
+        if let Some(filter) = &mut self.filter {
+            filter.add(key);
+        }
         self.last_key = Some(key.to_vec());
         self.entries += 1;
         Ok(())
@@ -96,17 +116,37 @@ impl Writer {
             self.finish_block()?;
         }
 
-        let index_offset = self.offset;
-        self.file.write_all(&self.index)?;
-        self.file
-            .write_all(&crc32c::crc32c(&self.index).to_le_bytes())?;
+        // The filter goes between the data and the index, so the index still
+        // ends right where the footer starts, as in version 1.
+        let filter = match &self.filter {
+            Some(builder) => {
+                let block = builder.finish();
+                let at = (self.offset, block.len() as u64);
+                self.write_checked(&block)?;
+                Some(at)
+            }
+            None => None,
+        };
 
-        let mut footer = Vec::with_capacity(FOOTER_LEN);
+        let index_offset = self.offset;
+        let index = std::mem::take(&mut self.index);
+        self.write_checked(&index)?;
+
+        let mut footer = Vec::with_capacity(FOOTER_V2_LEN);
         footer.extend_from_slice(&index_offset.to_le_bytes());
-        footer.extend_from_slice(&(self.index.len() as u64).to_le_bytes());
+        footer.extend_from_slice(&(index.len() as u64).to_le_bytes());
+        if let Some((filter_offset, filter_len)) = filter {
+            footer.extend_from_slice(&filter_offset.to_le_bytes());
+            footer.extend_from_slice(&filter_len.to_le_bytes());
+        }
         footer.extend_from_slice(&max_seq.to_le_bytes());
         footer.extend_from_slice(&self.entries.to_le_bytes());
-        footer.extend_from_slice(&VERSION.to_le_bytes());
+        let version = if filter.is_some() {
+            VERSION
+        } else {
+            VERSION_NO_FILTER
+        };
+        footer.extend_from_slice(&version.to_le_bytes());
         let crc = crc32c::crc32c(&footer);
         footer.extend_from_slice(&crc.to_le_bytes());
         footer.extend_from_slice(MAGIC);
@@ -127,11 +167,19 @@ impl Writer {
         self.index
             .extend_from_slice(&(self.block.len() as u32).to_le_bytes());
 
-        self.file.write_all(&self.block)?;
-        self.file
-            .write_all(&crc32c::crc32c(&self.block).to_le_bytes())?;
-        self.offset += (self.block.len() + CRC_LEN) as u64;
+        let block = std::mem::take(&mut self.block);
+        self.write_checked(&block)?;
+        // Hand the buffer back, so the next block reuses its memory.
+        self.block = block;
         self.block.clear();
+        Ok(())
+    }
+
+    /// Write `bytes` followed by their checksum, and advance `offset`.
+    fn write_checked(&mut self, bytes: &[u8]) -> Result<()> {
+        self.file.write_all(bytes)?;
+        self.file.write_all(&crc32c::crc32c(bytes).to_le_bytes())?;
+        self.offset += (bytes.len() + CRC_LEN) as u64;
         Ok(())
     }
 }
