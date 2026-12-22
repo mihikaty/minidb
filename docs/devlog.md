@@ -128,3 +128,18 @@ Short notes as I go: what I built, what broke, what I learned. These become the 
 - Also shortened the random compaction test (32 cases of 200–500 actions became 8 cases of 150–400). It took about 110 s alone and now takes about 14 s, and it still compacts in every run (it asserts that).
 - **Learned:** The 4.1 migration test only used table numbers from 1 up. Edge values (0, empty, maximum) need their own cases.
 - **Next:** 4.4, a bloom filter per table.
+
+### 2026-12-22
+- **Did:** Task 4.4. Every new table has a bloom filter of its keys, stored between the data blocks and the index and loaded on open. `get` asks it before the index, so most lookups of absent keys read no block. Written unattended; the decisions below are waiting for review in the PR.
+- **Decisions:**
+  - **On-disk change:** SSTable version 2. The filter block sits between the data and the index, and the footer gets two fields (filter offset and length). Version 1 tables still open, with no filter. The version stays the 16th-to-last byte in both, so the reader finds it before it knows the footer's length.
+  - 10 bits per key and 7 probes (`10 × ln 2`, rounded), which predicts 0.82% false positives. `k` is stored in the filter block, so the reader doesn't assume it.
+  - The hash is FNV-1a with the splitmix64 finalizer, written by hand. `DefaultHasher` may change between Rust versions, and a changed hash would make old filters say "no" to keys they hold. A test pins three outputs, checked against a separate Python version.
+  - Positions come from double hashing (`h1 + i × h2` from the two halves of one hash) instead of seven separate hashes.
+  - One filter per table, not one per block. The whole filter stays in memory, about 1.25 bytes per key.
+  - Tombstones go in the filter, so a lookup still finds a delete and stops there.
+  - The writer keeps one 8-byte hash per key until the end, because the filter's size depends on the number of keys.
+  - Filters are only used by `get`. A scan reads every table in its range anyway.
+- **Measured:** False-positive rate 0.82–0.85% over 100,000 absent keys, for three key shapes (target 0.82%). In a database with 3 level 0 and 4 level 1 tables, absent keys skipped 23,780 of 23,996 table lookups (99.1%).
+- **Learned:**
+- **Next:** 5.1, criterion benchmarks.

@@ -115,10 +115,17 @@ fn a_lookup_reads_at_most_one_level_1_table() -> Result<()> {
             .map(|t| t.reader.block_reads())
             .sum()
     };
-    for key in [&b"a"[..], b"aa", b"d", b"dd", b"l"] {
+    for key in [&b"a"[..], b"d", b"l"] {
         let before = reads(&db);
         db.get(key)?;
         assert_eq!(reads(&db), before + 1, "{key:?}");
+    }
+    // Absent keys inside a table's range: the index points at a block, but the
+    // bloom filter usually answers first, so at most one block is read.
+    for key in [&b"aa"[..], b"dd"] {
+        let before = reads(&db);
+        assert_eq!(db.get(key)?, None);
+        assert!(reads(&db) <= before + 1, "{key:?}");
     }
     let before = reads(&db);
     assert_eq!(db.get(b"z")?, None); // past every table
@@ -127,6 +134,90 @@ fn a_lookup_reads_at_most_one_level_1_table() -> Result<()> {
     // A short scan doesn't touch the tables after its end.
     assert_eq!(db.scan(b"c", b"d")?.count(), 1);
     assert_eq!(reads(&db), before + 1);
+    Ok(())
+}
+
+/// Acceptance (4.4): lookups for absent keys skip at least 95% of the tables
+/// they ask, because the bloom filter answers before any block is read.
+#[test]
+fn absent_keys_skip_almost_every_table() -> Result<()> {
+    const KEYS: u32 = 6000;
+    let key = |i: u32| format!("key{i:06}").into_bytes();
+    // Visits 0..KEYS in a scrambled order (7919 is prime, so no repeats).
+    // Every table then spans the whole key range, so without a filter the
+    // index would send every lookup to a block.
+    let scrambled = |i: u32| (i * 7919) % KEYS;
+
+    let dir = tempfile::tempdir()?;
+    let mut db = Db::open_with(dir.path(), small(20_000))?;
+    for i in 0..KEYS {
+        db.put(&key(2 * scrambled(i)), b"value")?;
+    }
+    flush(&mut db)?;
+    // Two more flushes of every tenth key, so level 0 has more tables to ask.
+    for round in 0..2 {
+        for i in (round..KEYS).step_by(10) {
+            db.put(&key(2 * scrambled(i)), b"newer")?;
+        }
+        flush(&mut db)?;
+    }
+    let levels = db.shared.levels();
+    let l0 = levels.l0.len() as u64;
+    assert!((2..4).contains(&l0), "{l0} level 0 tables");
+    assert!(levels.l1.len() >= 3, "{} level 1 tables", levels.l1.len());
+
+    let tables = || levels.l0.iter().chain(&levels.l1);
+    let lookups = || -> u64 { tables().map(|t| t.reader.lookups()).sum() };
+    let skips = || -> u64 { tables().map(|t| t.reader.filter_skips()).sum() };
+    let (lookups_before, skips_before) = (lookups(), skips());
+
+    // Odd keys sit between real ones, so every key range covers them.
+    for i in 0..KEYS - 1 {
+        assert_eq!(db.get(&key(2 * i + 1))?, None);
+    }
+    let asked = lookups() - lookups_before;
+    let skipped = skips() - skips_before;
+    // Each lookup asks every level 0 table and one level 1 table.
+    assert_eq!(asked, (l0 + 1) * u64::from(KEYS - 1));
+    assert!(
+        skipped * 100 >= asked * 95,
+        "skipped {skipped} of {asked} tables"
+    );
+
+    // Present keys are still found, whichever level holds them.
+    assert_eq!(db.get(&key(2 * scrambled(0)))?, Some(b"newer".to_vec()));
+    assert_eq!(db.get(&key(2 * scrambled(5)))?, Some(b"value".to_vec()));
+    Ok(())
+}
+
+/// A database from before Task 4.4 has tables without filters. They are read
+/// as they are, and compaction replaces them with tables that have one.
+#[test]
+fn old_tables_without_filters_are_read_and_then_compacted_away() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut writer = sst::Writer::create_v1(&dir.path().join("000001.sst"))?;
+    writer.add(b"a", Some(b"old"))?;
+    writer.add(b"b", None)?;
+    writer.add(b"c", Some(b"old"))?;
+    writer.finish(3)?;
+
+    let mut db = Db::open_with(dir.path(), small(1000))?;
+    assert!(!db.shared.levels().l0[0].reader.has_filter());
+    assert_eq!(db.get(b"a")?, Some(b"old".to_vec()));
+    assert_eq!(db.get(b"b")?, None);
+
+    for i in 0..3u8 {
+        db.put(&[b'd', i], b"new")?;
+        flush(&mut db)?;
+    }
+    let levels = db.shared.levels();
+    assert!(levels.l0.is_empty());
+    assert!(levels.l1.iter().all(|t| t.reader.has_filter()));
+    assert_eq!(db.get(b"a")?, Some(b"old".to_vec()));
+    assert_eq!(db.get(b"c")?, Some(b"old".to_vec()));
+    assert_eq!(db.len()?, 5);
+    assert!(!dir.path().join("000001.sst").exists());
+    assert_only_live_files(&db)?;
     Ok(())
 }
 

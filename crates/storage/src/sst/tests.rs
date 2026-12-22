@@ -155,3 +155,80 @@ fn truncated_file_is_refused() -> Result<()> {
     }
     Ok(())
 }
+
+/// Acceptance (4.4): the filter is stored in the file and checked before the
+/// index, so most lookups of absent keys read no block at all.
+#[test]
+fn absent_keys_are_answered_by_the_filter() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // Even numbers only. Odd keys fall between real ones, so the index alone
+    // would send every lookup to a block.
+    let entries: BTreeMap<Vec<u8>, Value> = (0..20_000u32)
+        .map(|i| (key(i * 2), (i % 10 != 0).then(|| b"v".to_vec())))
+        .collect();
+    let table = Reader::open(&write_table(dir.path(), &entries)?)?;
+    assert!(table.has_filter());
+
+    for i in 0..20_000u32 {
+        assert_eq!(table.get(&key(i * 2 + 1))?, None);
+    }
+    assert_eq!(table.lookups(), 20_000);
+    let reads = table.block_reads();
+    assert_eq!(table.filter_skips() + reads, 20_000);
+    assert!(reads <= 400, "{reads} of 20000 absent lookups read a block");
+
+    // Tombstones are in the filter too, so a delete is still found.
+    assert_eq!(table.get(&key(0))?, Some(None));
+    assert_eq!(table.filter_skips() + table.block_reads(), 20_001);
+    Ok(())
+}
+
+/// Tables written before Task 4.4 have no filter. They must still open and
+/// answer every lookup correctly.
+#[test]
+fn version_1_tables_without_a_filter_still_work() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("000001.sst");
+    let mut writer = Writer::create_v1(&path)?;
+    writer.add(b"a", Some(b"1"))?;
+    writer.add(b"b", None)?;
+    writer.add(b"d", Some(b"4"))?;
+    writer.finish(7)?;
+
+    let bytes = fs::read(&path)?;
+    let version_at = bytes.len() - FOOTER_TAIL_LEN;
+    assert_eq!(
+        bytes[version_at..version_at + 4],
+        VERSION_NO_FILTER.to_le_bytes()
+    );
+
+    let table = Reader::open(&path)?;
+    assert!(!table.has_filter());
+    assert_eq!(table.get(b"a")?, Some(Some(b"1".to_vec())));
+    assert_eq!(table.get(b"b")?, Some(None));
+    assert_eq!(table.get(b"c")?, None);
+    assert_eq!(table.filter_skips(), 0);
+    assert_eq!(table.max_seq(), 7);
+    assert_eq!(table.entries(), 3);
+    Ok(())
+}
+
+/// A version this code doesn't know is refused, not guessed at, even with a
+/// checksum that matches.
+#[test]
+fn unknown_version_is_refused() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let entries = BTreeMap::from([(b"k".to_vec(), Some(b"v".to_vec()))]);
+    let path = write_table(dir.path(), &entries)?;
+    let mut bytes = fs::read(&path)?;
+    let version_at = bytes.len() - FOOTER_TAIL_LEN;
+    bytes[version_at..version_at + 4].copy_from_slice(&3u32.to_le_bytes());
+    let footer_at = bytes.len() - FOOTER_V2_LEN;
+    let crc = crc32c::crc32c(&bytes[footer_at..version_at + 4]);
+    bytes[version_at + 4..version_at + 8].copy_from_slice(&crc.to_le_bytes());
+    fs::write(&path, &bytes)?;
+
+    let err = Reader::open(&path).map(|_| ()).unwrap_err();
+    assert!(err.to_string().contains("unknown version 3"), "{err}");
+    Ok(())
+}

@@ -64,6 +64,10 @@ A failed compaction is reported by the next write, or by `db.wait_for_compaction
 
 To share one database between threads, wrap it in an `RwLock`: reads take `&self`, writes take `&mut self`. Every table still holds a file open.
 
+### Bloom filters
+
+Every table stores a bloom filter of its keys (10 bits per key, 7 hash probes), and keeps it in memory while open. `get` asks the filter before the block index: if the filter says the key isn't there, the table is skipped without reading anything. About 0.8% of lookups for absent keys get a "maybe" and read a block for nothing; the tests measure 0.82–0.85%. Tables written before filters existed (format version 1) are still read, just without skipping, and each one gets a filter when compaction rewrites it.
+
 **How this is tested:** `tests/m2_crash.rs` starts a separate process that writes as fast as it can, kills it with SIGKILL at a different moment each round, reopens the database and checks that every write the process reported as done is present with the right value. `tests/m2_recovery.rs` cuts the log at every possible byte, garbles the last record, pads it with zeros and corrupts the middle, and checks each case. The crash test covers process crashes, not power loss; testing power loss needs a VM or a fault-injecting filesystem.
 
 ---
@@ -109,7 +113,8 @@ To share one database between threads, wrap it in an `RwLock`: reads take `&self
 | Sync default | `fsync` on every write | Safe unless told otherwise; `OsDecides` is opt-in |
 | Torn tail vs corruption | Cut a bad record only if it is the last thing in the log | Never silently drop valid records that come after damage |
 | Concurrency guard | `LOCK` file with an OS file lock | Released automatically if the process dies, so a crash never leaves a stale lock |
-| SSTable format | Data blocks + index block + bloom filter + footer | Standard layout, easy to explain |
+| SSTable format | Data blocks + bloom filter + index block + footer | Standard layout, easy to explain |
+| Bloom filter | 10 bits per key, double hashing from one 64-bit hash | ~0.8% false positives for 1.25 bytes per key; the hash is written by hand because it is part of the file format |
 | Compaction | Simple leveled (L0 → L1) | Size-tiered vs leveled tradeoffs can come later |
 | Vector index | HNSW, nodes stored in a `Vec` and referenced by index | Avoids borrow-checker fights with graph references |
 
@@ -142,7 +147,7 @@ Each milestone ends with passing tests and a tagged commit.
 - ✓ MANIFEST file tracking live SSTables, replayed on open; leftovers from a crash are deleted (see `crates/storage/src/manifest.rs`)
 - ✓ Merge SSTables, dropping overwritten keys and old tombstones (see `crates/storage/src/db/compaction.rs`)
 - ✓ Run compaction on a background thread, so writes don't wait for it (see `crates/storage/src/db/shared.rs`)
-- Bloom filter per SSTable to skip files on reads
+- ✓ Bloom filter per SSTable (10 bits per key), so lookups skip tables that don't hold the key (see `crates/storage/src/sst/bloom.rs`)
 - `criterion` benchmarks: write throughput, read latency (p50/p99), bloom filter effectiveness
 
 ### M5 — Vector index (week 5)
