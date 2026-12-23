@@ -12,6 +12,7 @@ A storage engine and vector database written in Rust from scratch, to learn how 
 cargo test                          # all tests, including 20 crash rounds
 CRASH_ROUNDS=100 cargo test m2_crash  # a longer crash run
 cargo run -p minidb-cli             # REPL, stores data in ./data
+cargo bench -p minidb-storage       # benchmarks, ~2 min (results in docs/benchmarks.md)
 ```
 
 ```
@@ -148,7 +149,9 @@ Each milestone ends with passing tests and a tagged commit.
 - ✓ Merge SSTables, dropping overwritten keys and old tombstones (see `crates/storage/src/db/compaction.rs`)
 - ✓ Run compaction on a background thread, so writes don't wait for it (see `crates/storage/src/db/shared.rs`)
 - ✓ Bloom filter per SSTable (10 bits per key), so lookups skip tables that don't hold the key (see `crates/storage/src/sst/bloom.rs`)
-- `criterion` benchmarks: write throughput, read latency (p50/p99), bloom filter effectiveness
+- ✓ `criterion` benchmarks: write throughput, read latency (p50/p99), scans; results and machine specs in `docs/benchmarks.md`
+- Same workload against RocksDB or sled, side by side
+- README write-up: architecture, decisions, benchmarks, how to run everything
 
 ### M5 — Vector index (week 5)
 - HNSW in memory: insert, k-nearest-neighbor search
@@ -180,9 +183,11 @@ minidb/
 ├── crates/
 │   ├── storage/            # the engine (M1–M4)
 │   │   ├── src/
-│   │   └── tests/
+│   │   ├── tests/
+│   │   └── benches/        # criterion + latency benchmarks
 │   └── cli/                # REPL binary
 ├── docs/
-│   └── devlog.md
+│   ├── devlog.md
+│   └── benchmarks.md
 └── .github/workflows/ci.yml
 ```

@@ -143,3 +143,18 @@ Short notes as I go: what I built, what broke, what I learned. These become the 
 - **Measured:** False-positive rate 0.82–0.85% over 100,000 absent keys, for three key shapes (target 0.82%). In a database with 3 level 0 and 4 level 1 tables, absent keys skipped 23,780 of 23,996 table lookups (99.1%).
 - **Learned:**
 - **Next:** 5.1, criterion benchmarks.
+
+### 2026-12-23
+- **Did:** Task 5.1. Benchmarks: `benches/engine.rs` (criterion: sequential, random and fsynced writes, present and absent `get`, short and full scans) and `benches/latency.rs` (p50/p90/p99/p99.9/max of single puts and gets). Results and machine specs are in `docs/benchmarks.md`. Written unattended; the decisions below are waiting for review in the PR.
+- **Decisions:**
+  - Two benchmarks, because criterion reports the mean of batches and can't give p99. The latency one times each operation with `Instant` and sorts the samples (nearest-rank percentiles, so every number is a latency that happened).
+  - 16-byte keys and 100-byte values, as in LevelDB's and RocksDB's `db_bench`, so 5.2 can run the same workload.
+  - Writes are benchmarked with `SyncMode::OsDecides`; `EveryWrite` gets its own small benchmark. Otherwise every write number is just the disk's `fsync` time.
+  - Only even key numbers are written. Absent keys are the odd ones, inside every table's range, so the bloom filter is what rejects them.
+  - Reads run against 250,000 keys loaded in random order, after compaction settles: 2 level 0 tables, 4 level 1 tables, and a memtable.
+  - A small seeded generator (splitmix64) instead of the `rand` crate: all it needs is a repeatable shuffle.
+  - The helpers are shared through `benches/common/mod.rs`, and `tests/m5_bench_support.rs` checks them (present keys present, absent keys absent and in range, percentile math), so `cargo test` catches a benchmark that measures the wrong thing.
+  - Databases go in the system temp directory, or `MINIDB_BENCH_DIR`.
+- **Measured:** ~900 K sequential and ~730 K random writes/s; 9.6 K writes/s with `fsync` on each. `get` 2.1 µs for a present key, 0.55 µs for an absent one. The slowest put (~23 ms) is the one that flushes; exactly 13 puts out of 500,000 took over 1 ms, one per flush. Absent-key p99 (3.5 µs) matches a present key: about 2.5% of absent lookups hit a bloom false positive.
+- **Learned:**
+- **Next:** 5.2, the same workload against RocksDB or sled.
