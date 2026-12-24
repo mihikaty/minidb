@@ -13,6 +13,7 @@ cargo test                          # all tests, including 20 crash rounds
 CRASH_ROUNDS=100 cargo test m2_crash  # a longer crash run
 cargo run -p minidb-cli             # REPL, stores data in ./data
 cargo bench -p minidb-storage       # benchmarks, ~2 min (results in docs/benchmarks.md)
+cargo bench -p minidb-compare --features rocksdb  # minidb vs RocksDB; first build compiles RocksDB (~8 min)
 ```
 
 ```
@@ -150,7 +151,7 @@ Each milestone ends with passing tests and a tagged commit.
 - ✓ Run compaction on a background thread, so writes don't wait for it (see `crates/storage/src/db/shared.rs`)
 - ✓ Bloom filter per SSTable (10 bits per key), so lookups skip tables that don't hold the key (see `crates/storage/src/sst/bloom.rs`)
 - ✓ `criterion` benchmarks: write throughput, read latency (p50/p99), scans; results and machine specs in `docs/benchmarks.md`
-- Same workload against RocksDB or sled, side by side
+- ✓ Same workload against RocksDB, side by side, with explanations; results in `docs/benchmarks.md` (see `crates/compare`)
 - README write-up: architecture, decisions, benchmarks, how to run everything
 
 ### M5 — Vector index (week 5)
@@ -185,7 +186,8 @@ minidb/
 │   │   ├── src/
 │   │   ├── tests/
 │   │   └── benches/        # criterion + latency benchmarks
-│   └── cli/                # REPL binary
+│   ├── cli/                # REPL binary
+│   └── compare/            # the same benchmarks against RocksDB (Task 5.2)
 ├── docs/
 │   ├── devlog.md
 │   └── benchmarks.md

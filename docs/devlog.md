@@ -158,3 +158,20 @@ Short notes as I go: what I built, what broke, what I learned. These become the 
 - **Measured:** ~900 K sequential and ~730 K random writes/s; 9.6 K writes/s with `fsync` on each. `get` 2.1 µs for a present key, 0.55 µs for an absent one. The slowest put (~23 ms) is the one that flushes; exactly 13 puts out of 500,000 took over 1 ms, one per flush. Absent-key p99 (3.5 µs) matches a present key: about 2.5% of absent lookups hit a bloom false positive.
 - **Learned:**
 - **Next:** 5.2, the same workload against RocksDB or sled.
+
+### 2026-12-24
+- **Did:** Task 5.2. A new crate, `crates/compare`, runs the 5.1 benchmarks against minidb and RocksDB side by side (`benches/compare.rs` with criterion, `benches/compare_latency.rs` for percentiles). Results and explanations are in `docs/benchmarks.md` under "minidb vs RocksDB". Written unattended; the decisions below are waiting for review in the PR.
+- **Decisions:**
+  - RocksDB rather than sled. RocksDB is the same design (LSM, leveled compaction, WAL, bloom filters), so the differences point at specific parts of minidb. sled is a different design, so a difference would be harder to explain.
+  - RocksDB is set to minidb's values wherever minidb has an equivalent: 4 MB memtable, no compression, 10-bit bloom filters, 4 KB blocks, compaction at 4 level 0 tables, 4 MB output tables. Everything else is RocksDB's default. Left at defaults, the comparison would mostly measure a 64 MB memtable and compression.
+  - The block cache stays on (RocksDB's default), and a second RocksDB, `rocksdb-nocache`, runs the read benchmarks without it, to show how much of the read difference is the cache.
+  - The benchmarks are written once against an `Engine` trait and reuse the 5.1 helpers, so both engines run exactly the same keys in the same order.
+  - `scan` in the trait takes a callback that gets slices, so RocksDB isn't made to copy entries it doesn't need to. minidb's scan already returns owned `Vec`s, and that cost is part of what's measured.
+  - RocksDB is behind a `rocksdb` feature, because it takes ~8 minutes to compile. `cargo test --all` builds the crate without it; a separate CI job builds it and runs clippy and the tests with it.
+  - Compression libraries are left out of the RocksDB build (`default-features = false`), since compression is off.
+  - `tests/same_workload.rs` checks fairness: both engines give the same answers, both keep an unflushed write across a reopen (RocksDB's log is on), and RocksDB's `OPTIONS` file shows the settings we asked for.
+  - Each number is the range over three runs, because this VM changed some results by 2× between runs. Only differences that held in every run are called real.
+- **Measured:** minidb took writes 1.35–1.6× faster, but its slowest put was 15–24 ms against RocksDB's 1.3–4.1 ms, because RocksDB flushes in the background. With `fsync` on every write both did ~9.5 K writes/s. Point reads were close (minidb as fast or faster). RocksDB scanned 1.5–2.6× faster.
+- **Learned:**
+- **Next:** 5.3, the README write-up. Two concrete follow-ups came out of this: a background flush (second memtable) to remove the slow puts, and a scan that lends out slices instead of allocating two `Vec`s per entry.
+

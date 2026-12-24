@@ -1,0 +1,38 @@
+[package]
+name = "minidb-compare"
+description = "Task 5.2: runs the 5.1 benchmark workload against minidb and RocksDB side by side"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+# RocksDB is a C++ library. Building it takes ~8 minutes on a 2-core machine,
+# so it is behind a feature: `cargo test --all` and the normal CI job build
+# this crate without it (minidb side only), and the comparison benchmarks ask
+# for it explicitly:
+#
+#     cargo bench -p minidb-compare --features rocksdb
+[features]
+rocksdb = ["dep:rocksdb"]
+
+[dependencies]
+minidb-storage = { path = "../storage" }
+# No compression libraries (snappy, lz4, zstd...): minidb doesn't compress, so
+# the comparison turns compression off, and leaving them out saves build time.
+# `bindgen-runtime` is the default way the crate finds the C++ headers.
+rocksdb = { version = "0.25.0", default-features = false, features = ["bindgen-runtime"], optional = true }
+
+[dev-dependencies]
+criterion = "0.8.2"
+tempfile = "3.27.0"
+
+[[bench]]
+name = "compare"
+harness = false
+required-features = ["rocksdb"]
+
+[[bench]]
+name = "compare_latency"
+harness = false
+required-features = ["rocksdb"]
