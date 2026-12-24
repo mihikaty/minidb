@@ -22,3 +22,22 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test --all
+
+  # Task 5.2: the RocksDB side of the comparison. A separate job because
+  # building RocksDB (C++) takes several minutes, and the check above
+  # shouldn't wait for it. Lint and Test each build RocksDB once (~8 min each
+  # on a cold cache); rust-cache keeps the builds between runs. The benchmarks
+  # aren't run here, since that would be a third, optimized build, but clippy
+  # still compiles them.
+  compare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Lint
+        run: cargo clippy -p minidb-compare --features rocksdb --all-targets -- -D warnings
+      - name: Test
+        run: cargo test -p minidb-compare --features rocksdb
