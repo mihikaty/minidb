@@ -31,7 +31,7 @@ cargo test  -p minidb-compare --features rocksdb  # checks the comparison is fai
 cargo bench -p minidb-compare --features rocksdb  # runs it
 ```
 
-The REPL knows `put <key> <value>`, `get <key>`, `del <key>`, `scan <start> <end>` and `exit`:
+The REPL knows `put <key> <value>`, `get <key>`, `del <key>`, `scan <start> <end>`, `len` and `exit`:
 
 ```text
 minidb at data (replayed 0 log records)
