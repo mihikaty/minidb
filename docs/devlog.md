@@ -175,3 +175,15 @@ Short notes as I go: what I built, what broke, what I learned. These become the 
 - **Learned:**
 - **Next:** 5.3, the README write-up. Two concrete follow-ups came out of this: a background flush (second memtable) to remove the slow puts, and a scan that lends out slices instead of allocating two `Vec`s per entry.
 
+
+### 2026-12-25
+- **Did:** Task 5.3. Rewrote the README as the project's front page: what minidb is and its status, how to run everything, a Rust usage example, the architecture (write path, read path, files on disk, SSTable layout), durability and recovery, the design decisions, a benchmark summary against RocksDB, what each test covers, and known limitations. M4 is done. Written unattended; the decisions below are waiting for review in the PR.
+- **Decisions:**
+  - One README, with the detail kept elsewhere. It summarises and links: full benchmark tables stay in `docs/benchmarks.md`, the reasoning behind each decision stays in this devlog, the byte-level formats stay in the source doc comments. Copying them would mean two versions to keep in step.
+  - The order is the one a reader asks in: what is it, how do I run it, how does it work, why is it built this way, how fast is it, how do I know it's right, what doesn't it do. The winter break plan moved below all of that.
+  - The benchmark summary uses the minidb-vs-RocksDB run only, not the 5.1 run, because the two ran on different VMs and mixing them would compare numbers that can't be compared.
+  - A "Known limitations" section, with the fix for each. An honest list of what's missing (flush in the `put`, allocating scans, a file open per table, two levels) is more useful to a reader, and in an interview, than leaving it out.
+  - The README's Rust example is compiled as a doctest (`ReadmeDoctests` in `src/lib.rs`, behind `cfg(doctest)`), marked `no_run` so it doesn't create a `data` directory when tests run. Every other code block is tagged (`bash`, `text`), because rustdoc compiles untagged blocks as Rust.
+  - `tests/m5_readme.rs` checks that every `crates/...` and `docs/...` path the README names exists, and that every `-p <crate>` it runs is a workspace member. It asserts it found at least 10 paths and 3 crates, so it can't pass by checking nothing.
+- **Learned:**
+- **Next:** The engine roadmap (Tasks 1–5) is done. Task 6, the HNSW vector index, waits for design sign-off. Follow-ups from the benchmarks: a background flush (second memtable), and a scan that lends out slices.
