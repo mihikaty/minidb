@@ -22,3 +22,13 @@ pub use db::{Db, Options};
 pub use error::{Error, Result};
 pub use merge::Scan;
 pub use wal::{Recovery, SyncMode};
+
+/// Compiles the Rust example in the README as a doctest, so the README can't
+/// show an API that no longer exists. `cfg(doctest)` means this only exists
+/// while `cargo test` collects doctests; normal builds never see it.
+///
+/// The example is marked `no_run`: it is compiled but not run, because running
+/// it would create a `data` directory wherever the tests happen to run.
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+pub struct ReadmeDoctests;
